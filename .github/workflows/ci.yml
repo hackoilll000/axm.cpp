@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout AXM.cpp
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev libgomp1 python3 curl
+
+      - name: Fetch AXM-LANG compiler (axmc 0.3.0-beta)
+        run: |
+          git clone --depth 1 https://github.com/hackoilll000/AXM-LANG.git /tmp/AXM-LANG
+          /tmp/AXM-LANG/release/axmc version
+
+      - name: Build release binary & enforce < 500 KB stripped cap
+        run: |
+          bash scripts/build.sh
+          SIZE=$(wc -c < build/axmcpp)
+          echo "Stripped binary size: ${SIZE} bytes"
+          test "$SIZE" -lt 512000
+
+      - name: Run Phase 1 verification gate
+        run: bash tests/run_tests.sh
+
+      - name: Run Phase 2 verification gate
+        run: bash tests/test_phase2.sh
+
+      - name: Build C-ABI library & run Phase 3 verification gate
+        run: |
+          bash scripts/build_all.sh
+          bash tests/test_phase3.sh

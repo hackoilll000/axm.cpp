@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 560" width="1160" height="560" role="img" aria-label="AXM.cpp Layered Architecture Diagram">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="5" refY="8" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1 L 5 8 L 9 1" fill="none" stroke="#38BDF8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <linearGradient id="hdr" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1160" height="560" rx="16" fill="#0D1117"/>
+  <rect x="0.75" y="0.75" width="1158.5" height="558.5" rx="15.5" fill="none" stroke="#30363D" stroke-width="1.5"/>
+
+  <text x="48" y="46" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="20" font-weight="700" fill="#F0F6FC">AXM.cpp Layered Architecture</text>
+  <text x="1112" y="46" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#8B949E">Pure AXM-LANG core + minimal C11 OS/FFI shim</text>
+  <rect x="48" y="58" width="1064" height="1.5" fill="url(#hdr)" opacity="0.5"/>
+
+  <!-- Layer 1: Interfaces -->
+  <g transform="translate(48, 82)">
+    <rect width="1064" height="68" rx="10" fill="#161B22" stroke="#38BDF8" stroke-width="1.2"/>
+    <text x="20" y="24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#38BDF8" letter-spacing="0.8">INTERFACES</text>
+    <g transform="translate(150, 14)" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="13.5" font-weight="600">
+      <rect x="0" y="0" width="210" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="105" y="25" text-anchor="middle" fill="#F0F6FC">CLI (info / run / chat / batch)</text>
+
+      <rect x="230" y="0" width="290" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="375" y="25" text-anchor="middle" fill="#F0F6FC">OpenAI HTTP / SSE Server (native TCP)</text>
+
+      <rect x="540" y="0" width="350" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="715" y="25" text-anchor="middle" fill="#F0F6FC">Stable C-ABI Library (include/axmcpp.h)</text>
+    </g>
+  </g>
+
+  <line x1="580" y1="150" x2="580" y2="174" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Layer 2: Orchestration -->
+  <g transform="translate(48, 176)">
+    <rect width="1064" height="68" rx="10" fill="#161B22" stroke="#34D399" stroke-width="1.2"/>
+    <text x="20" y="24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#34D399" letter-spacing="0.8">DECODE &amp; BATCH</text>
+    <g transform="translate(150, 14)" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="13.5" font-weight="600">
+      <rect x="0" y="0" width="300" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="150" y="25" text-anchor="middle" fill="#F0F6FC">Continuous Batching (16–32+ Agents)</text>
+
+      <rect x="320" y="0" width="280" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="460" y="25" text-anchor="middle" fill="#F0F6FC">Speculative Decoding (Leviathan/Chen)</text>
+
+      <rect x="620" y="0" width="270" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="755" y="25" text-anchor="middle" fill="#F0F6FC">RFC 8259 JSON Grammar Masker</text>
+    </g>
+  </g>
+
+  <line x1="580" y1="244" x2="580" y2="268" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Layer 3: Memory & Attention -->
+  <g transform="translate(48, 270)">
+    <rect width="1064" height="68" rx="10" fill="#161B22" stroke="#38BDF8" stroke-width="1.2"/>
+    <text x="20" y="24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#38BDF8" letter-spacing="0.8">MEMORY &amp; ATTN</text>
+    <g transform="translate(150, 14)" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="13.5" font-weight="600">
+      <rect x="0" y="0" width="360" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="180" y="25" text-anchor="middle" fill="#F0F6FC">16-Token Paged Prefix KV-Cache (XXH64 + CoW)</text>
+
+      <rect x="380" y="0" width="230" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="495" y="25" text-anchor="middle" fill="#F0F6FC">KV Quant: F16 / Q8_0 / FP8</text>
+
+      <rect x="630" y="0" width="260" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="760" y="25" text-anchor="middle" fill="#F0F6FC">Tiled FlashAttention (Bc=16)</text>
+    </g>
+  </g>
+
+  <line x1="580" y1="338" x2="580" y2="362" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Layer 4: Weights & Kernels -->
+  <g transform="translate(48, 364)">
+    <rect width="1064" height="68" rx="10" fill="#161B22" stroke="#34D399" stroke-width="1.2"/>
+    <text x="20" y="24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#34D399" letter-spacing="0.8">WEIGHTS &amp; OPS</text>
+    <g transform="translate(150, 14)" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="13.5" font-weight="600">
+      <rect x="0" y="0" width="270" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="135" y="25" text-anchor="middle" fill="#F0F6FC">GGUF v2/v3 Zero-Copy mmap</text>
+
+      <rect x="290" y="0" width="230" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="405" y="25" text-anchor="middle" fill="#F0F6FC">BPE + SentencePiece (UTF-8)</text>
+
+      <rect x="540" y="0" width="350" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="715" y="25" text-anchor="middle" fill="#F0F6FC">Quant Kernels: F32 / F16 / Q4_0 / Q4_1 / Q8_0 / Q4_K / Q6_K</text>
+    </g>
+  </g>
+
+  <line x1="580" y1="432" x2="580" y2="456" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Layer 5: Hardware Backends -->
+  <g transform="translate(48, 458)">
+    <rect width="1064" height="68" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
+    <text x="20" y="24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#8B949E" letter-spacing="0.8">BACKENDS</text>
+    <g transform="translate(150, 14)" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="13.5" font-weight="600">
+      <rect x="0" y="0" width="280" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="140" y="25" text-anchor="middle" fill="#E6EDF3">x86_64 CPU SIMD (AVX2 / OpenMP)</text>
+
+      <rect x="300" y="0" width="240" height="40" rx="7" fill="#0D1117" stroke="#30363D"/>
+      <text x="420" y="25" text-anchor="middle" fill="#E6EDF3">ARM64 (NEON target ready)</text>
+
+      <rect x="560" y="0" width="330" height="40" rx="7" fill="#0D1117" stroke="#38BDF8" stroke-dasharray="4 3"/>
+      <text x="725" y="25" text-anchor="middle" fill="#38BDF8">WebGPU (Vulkan / Metal / DX12 via dlopen)</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux-x86_64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout AXM.cpp
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev libgomp1 python3
+
+      - name: Fetch AXM-LANG compiler (axmc 0.3.0-beta)
+        run: git clone --depth 1 https://github.com/hackoilll000/AXM-LANG.git /tmp/AXM-LANG
+
+      - name: Build release artifacts
+        run: |
+          bash scripts/build_all.sh
+          bash tests/run_tests.sh
+          bash tests/test_phase2.sh
+          bash tests/test_phase3.sh
+
+      - name: Package release bundle & SHA256SUMS.txt
+        run: |
+          mkdir -p release
+          cp build/axmcpp release/axmcpp-linux-x86_64
+          cp build/libaxmcpp.so release/libaxmcpp-linux-x86_64.so
+          cp build/libaxmcpp.a release/libaxmcpp-linux-x86_64.a
+          cp include/axmcpp.h release/axmcpp.h
+          cp LICENSE README.md release/
+          (cd release && sha256sum axmcpp-linux-x86_64 libaxmcpp-linux-x86_64.so libaxmcpp-linux-x86_64.a axmcpp.h > SHA256SUMS.txt)
+          ls -lh release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true

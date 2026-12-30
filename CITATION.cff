@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+title: "AXM.cpp: Ultra-Tiny All-Device Local LLM Inference Engine in Pure AXM-LANG"
+message: "If you use AXM.cpp in research or software, please cite it using the metadata below."
+type: software
+authors:
+  - name: "Ayush Mondal"
+    affiliation: "TRB FireOps"
+repository-code: "https://github.com/hackoilll000/axm.cpp"
+license: Apache-2.0
+version: "0.3.0"
+keywords:
+  - llm
+  - inference
+  - gguf
+  - axm-lang
+  - paged-kv-cache
+  - speculative-decoding
+  - webgpu

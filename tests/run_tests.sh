@@ -13,8 +13,12 @@ if [[ "$BIN_BYTES" -ge 409600 ]]; then
 fi
 echo "PASS: stripped binary size ${BIN_BYTES} bytes (< 400 KB target)"
 
-echo "=== [2/6] Generating deterministic synthetic GGUF v3 test models ==="
-python3 tests/gen_tiny_gguf.py
+echo "=== [2/6] Ensuring deterministic synthetic GGUF v3 test models ==="
+if [[ ! -f tests/tiny_refs.json || ! -f tests/tiny_llama.gguf || ! -f tests/tiny_qwen3.gguf || ! -f tests/tiny_gemma2.gguf || ! -f tests/tiny_spm.gguf ]]; then
+  python3 tests/gen_tiny_gguf.py
+else
+  echo "Using existing fixtures in tests/"
+fi
 
 echo "=== [3/6] Verifying axmcpp info (GGUF v3 header, metadata, quant breakdown, mmap offsets) ==="
 INFO_OUT=$(./build/axmcpp info -m tests/tiny_llama.gguf)

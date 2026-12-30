@@ -1,8 +1,22 @@
-node_modules/
+# Build outputs & compiled artifacts
 build/
 dist/
-coverage/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.dll
+
+# Generated deterministic test fixtures (recreated by tests/gen_tiny_gguf.py)
+tests/tiny_refs.json
+tests/*.gguf
+
+# OS / editor / logs
 .DS_Store
 *.log
+*.tmp
+*.swp
 .env*
-!.env.example
+node_modules/
+coverage/

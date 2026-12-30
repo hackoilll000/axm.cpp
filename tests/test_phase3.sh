@@ -13,29 +13,37 @@ if [[ "$BIN_BYTES" -ge 512000 ]]; then
 fi
 echo "PASS: stripped binary size ${BIN_BYTES} bytes (< 500 KB target)"
 
+if [[ ! -f tests/tiny_llama.gguf || ! -f tests/tiny_gemma2.gguf ]]; then
+  echo "Generating deterministic synthetic GGUF v3 test models..."
+  python3 tests/gen_tiny_gguf.py
+fi
+
 echo "=== [2/6] Verifying Speculative Decoding parity & rejection/rollback ==="
 BASE_IDS=$(./build/axmcpp run -m tests/tiny_llama.gguf -p "hi" --max-tokens 12 --temp 0 --seed 42 --print-ids)
-SPEC_OUT=$(./build/axmcpp run -m tests/tiny_llama.gguf -p "hi" --max-tokens 12 --temp 0 --seed 42 --draft-model tests/tiny_llama.gguf --draft-k 4 --print-ids)
-SPEC_IDS=$(echo "$SPEC_OUT" | sed -n '/^GEN_IDS:/p')
+SPEC_ERR=$(mktemp)
+SPEC_IDS=$(./build/axmcpp run -m tests/tiny_llama.gguf -p "hi" --max-tokens 12 --temp 0 --seed 42 --draft-model tests/tiny_llama.gguf --draft-k 4 --print-ids 2>"$SPEC_ERR")
 if [[ "$BASE_IDS" != "$SPEC_IDS" ]]; then
   echo "FAIL: speculative greedy mismatch: base='$BASE_IDS' vs spec='$SPEC_IDS'" >&2
+  rm -f "$SPEC_ERR"
   exit 1
 fi
-echo "$SPEC_OUT" | grep -q "SPEC_STATS:"
-echo "$SPEC_OUT" | grep -q "accept_rate_pct:  100.000000%"
-echo "  PASS (self-draft k=4): $SPEC_IDS ($(echo "$SPEC_OUT" | grep accept_rate_pct | xargs))"
+grep -q "SPEC_STATS:" "$SPEC_ERR"
+grep -q "accept_rate_pct:  100.000000%" "$SPEC_ERR"
+echo "  PASS (self-draft k=4): $SPEC_IDS ($(grep accept_rate_pct "$SPEC_ERR" | xargs))"
 
 # Cross-model draft forces real rejections & KV rollback while preserving 100% target-only greedy parity
-XSPEC_OUT=$(./build/axmcpp run -m tests/tiny_llama.gguf -p "hi" --max-tokens 12 --temp 0 --seed 42 --draft-model tests/tiny_gemma2.gguf --draft-k 4 --print-ids)
-XSPEC_IDS=$(echo "$XSPEC_OUT" | sed -n '/^GEN_IDS:/p')
+XSPEC_IDS=$(./build/axmcpp run -m tests/tiny_llama.gguf -p "hi" --max-tokens 12 --temp 0 --seed 42 --draft-model tests/tiny_gemma2.gguf --draft-k 4 --print-ids 2>"$SPEC_ERR")
 if [[ "$BASE_IDS" != "$XSPEC_IDS" ]]; then
   echo "FAIL: cross-model speculative greedy mismatch: base='$BASE_IDS' vs xspec='$XSPEC_IDS'" >&2
+  rm -f "$SPEC_ERR"
   exit 1
 fi
-echo "  PASS (cross-model draft w/ rejections & rollback): exact target parity ($(echo "$XSPEC_OUT" | grep accept_rate_pct | xargs))"
+echo "  PASS (cross-model draft w/ rejections & rollback): exact target parity ($(grep accept_rate_pct "$SPEC_ERR" | xargs))"
 
 # Stochastic Leviathan/Chen rejection sampling smoke check
-./build/axmcpp run -m tests/tiny_llama.gguf -p "hi" --max-tokens 8 --temp 0.8 --seed 42 --draft-model tests/tiny_llama.gguf --draft-k 4 --print-ids | grep -q "SPEC_STATS:"
+./build/axmcpp run -m tests/tiny_llama.gguf -p "hi" --max-tokens 8 --temp 0.8 --seed 42 --draft-model tests/tiny_llama.gguf --draft-k 4 --print-ids 2>"$SPEC_ERR" >/dev/null
+grep -q "SPEC_STATS:" "$SPEC_ERR"
+rm -f "$SPEC_ERR"
 echo "  PASS (stochastic rejection sampling smoke check)"
 
 echo "=== [3/6] Verifying Structured JSON output constraints (--json) ==="

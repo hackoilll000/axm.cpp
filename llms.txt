@@ -1,0 +1,26 @@
+# AXM.cpp
+
+> Standalone, Apache-2.0 local LLM inference engine written in Pure AXM-LANG (`axmc 0.3.0-beta`). Stripped Linux x86_64 binary: 271 KB (277,336 bytes). Supports GGUF v2/v3 zero-copy mmap, Llama 2/3.x, Qwen 2.5/3, Gemma 2/3/4, 16-token paged prefix KV-caching (F16/Q8_0/FP8), tiled FlashAttention, continuous batching (up to 32 agents), speculative decoding, RFC 8259 JSON grammar masking, OpenAI-compatible HTTP/SSE server, optional dynamic WebGPU shaders, and a stable C-ABI.
+
+## Docs
+- [README](README.md): Overview, feature comparison, install, quick start, and verified metrics
+- [Architecture](docs/ARCHITECTURE.md): Engine layers, paged KV, prefix cache, FlashAttention, speculative decoding, WebGPU bridge
+- [CLI Reference](docs/CLI_REFERENCE.md): All subcommands (`info`, `run`, `chat`, `batch`, `serve`) and flags
+- [API Reference](docs/API_REFERENCE.md): OpenAI REST/SSE endpoints and `include/axmcpp.h` C-ABI
+- [Building](docs/BUILDING.md): Linux, Android NDK, Windows, macOS, and optional `libwgpu_native`
+- [Agent Guide](AGENTS.md): Repo map, build/test commands, and engineering constraints
+
+## Key Source & Tooling
+- `src/main.axm`: CLI entry point
+- `include/axmcpp.h`: Public C-ABI header (`axmcpp_load`, `axmcpp_generate`, `axmcpp_free`, `axmcpp_last_error`)
+- `shaders/*.wgsl`: 5 WGSL compute shaders (128-thread workgroups, shared-memory reductions)
+- `scripts/build.sh`: Reproducible native release build
+- `scripts/build_all.sh`: Native CLI + `libaxmcpp.{so,a}` + `axmc` cross-target emit probes
+- `install.sh` / `install.ps1`: One-line installers with SHA-256 verification
+- `.agents/skills/axmcpp/SKILL.md`: Agent skill for running, batching, serving, and embedding AXM.cpp
+
+## Governance
+- [CHANGELOG](CHANGELOG.md)
+- [CONTRIBUTING](CONTRIBUTING.md)
+- [SECURITY](SECURITY.md)
+- [LICENSE](LICENSE)
