@@ -237,6 +237,8 @@ pub fn model_init(g: GgufModel, ctx_override: i64, max_ram_mb: i64, kv_f16: bool
     norm_offset = 1.0 as f32
     embed_scale = sqrt(dim as f64) as f32
     use_geglu = true
+  } else if str_eq(g.arch, "phi3") || str_eq(g.arch, "starcoder2") || str_eq(g.arch, "qwen2moe") || str_eq(g.arch, "olmo2") || str_eq(g.arch, "falcon") {
+    rope_neox = true
   }
 
   # Compute exact arena requirement and enforce --max-ram-mb

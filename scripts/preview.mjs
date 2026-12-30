@@ -45,7 +45,7 @@ function getBinarySize() {
     const bytes = fs.statSync(path.join(ROOT, "build", "axmcpp")).size;
     return `${bytes.toLocaleString("en-US")} B (${Math.ceil(bytes / 1024)} KB)`;
   } catch {
-    return "277,336 B (271 KB verified)";
+    return "359,352 B (351 KB verified)";
   }
 }
 
@@ -56,7 +56,7 @@ function renderIndex() {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AXM.cpp — 271 KB Local LLM Inference Engine</title>
+  <title>AXM.cpp v0.4.0 — 351 KB Local LLM Inference Engine</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
@@ -150,11 +150,11 @@ function renderIndex() {
         </div>
         <div class="stat">
           <div class="stat-label">Pure AXM-LANG</div>
-          <div class="stat-value">7,299 lines</div>
+          <div class="stat-value">7,919 lines</div>
         </div>
         <div class="stat">
-          <div class="stat-label">C11 FFI + C-ABI</div>
-          <div class="stat-value">774 lines</div>
+          <div class="stat-label">C11 FFI + SIMD + C-ABI</div>
+          <div class="stat-value">2,363 lines</div>
         </div>
         <div class="stat">
           <div class="stat-label">WGSL Shaders</div>
@@ -172,8 +172,9 @@ function renderIndex() {
       <h2>Quick Start</h2>
       <pre>bash scripts/build.sh
 ./build/axmcpp --help
-./build/axmcpp info -m model.gguf
-./build/axmcpp serve -m model.gguf --port 8080 --agents 16</pre>
+./build/axmcpp info -m SmolLM2-135M-Instruct-Q4_K_M.gguf
+./build/axmcpp run -m SmolLM2-135M-Instruct-Q4_K_M.gguf --chat -p "Name three rivers." --max-tokens 24 --temp 0
+./build/axmcpp serve -m model.gguf --port 8080 --agents 64 --kv-cache-dir ~/.cache/axmcpp/kv</pre>
       <div class="links">
         <a href="/README.md">README.md</a>
         <a href="/docs/ARCHITECTURE.md">Architecture</a>
@@ -214,7 +215,7 @@ const server = http.createServer((req, res) => {
 
   if (urlPath === "/health") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ status: "ok", app: "axmcpp" }));
+    res.end(JSON.stringify({ status: "ok", app: "axmcpp", version: "0.4.0" }));
     return;
   }
 

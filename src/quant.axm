@@ -1,43 +1,63 @@
-/// AXM.cpp — Byte-exact GGML Quantization Kernels & Dequantization (Pure AXM-LANG)
-/// Supports: F32 (0), F16 (1), Q4_0 (2), Q4_1 (3), Q8_0 (8), Q4_K (12), Q6_K (14)
+/// AXM.cpp v0.4.0 — GGML Quantization Registry & SIMD Kernel Dispatch
+/// Supports all 13 production types:
+///   F32 (0), F16 (1), Q4_0 (2), Q4_1 (3), Q5_0 (6), Q5_1 (7), Q8_0 (8),
+///   Q2_K (10), Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14), BF16 (30)
 /// License: Apache-2.0
 
 import "src/ffi.axm"
 
-pub fn ggml_type_f32() -> i64 { return 0 }
-pub fn ggml_type_f16() -> i64 { return 1 }
+pub fn ggml_type_f32() -> i64  { return 0 }
+pub fn ggml_type_f16() -> i64  { return 1 }
 pub fn ggml_type_q4_0() -> i64 { return 2 }
 pub fn ggml_type_q4_1() -> i64 { return 3 }
+pub fn ggml_type_q5_0() -> i64 { return 6 }
+pub fn ggml_type_q5_1() -> i64 { return 7 }
 pub fn ggml_type_q8_0() -> i64 { return 8 }
+pub fn ggml_type_q2_k() -> i64 { return 10 }
+pub fn ggml_type_q3_k() -> i64 { return 11 }
 pub fn ggml_type_q4_k() -> i64 { return 12 }
+pub fn ggml_type_q5_k() -> i64 { return 13 }
 pub fn ggml_type_q6_k() -> i64 { return 14 }
+pub fn ggml_type_bf16() -> i64 { return 30 }
 
 pub fn quant_type_name(tid: i64) -> str {
-  if tid == 0 { return "F32" }
-  if tid == 1 { return "F16" }
-  if tid == 2 { return "Q4_0" }
-  if tid == 3 { return "Q4_1" }
-  if tid == 8 { return "Q8_0" }
+  if tid == 0  { return "F32" }
+  if tid == 1  { return "F16" }
+  if tid == 2  { return "Q4_0" }
+  if tid == 3  { return "Q4_1" }
+  if tid == 6  { return "Q5_0" }
+  if tid == 7  { return "Q5_1" }
+  if tid == 8  { return "Q8_0" }
+  if tid == 10 { return "Q2_K" }
+  if tid == 11 { return "Q3_K" }
   if tid == 12 { return "Q4_K" }
+  if tid == 13 { return "Q5_K" }
   if tid == 14 { return "Q6_K" }
+  if tid == 30 { return "BF16" }
   return "UNKNOWN"
 }
 
 pub fn quant_block_size(tid: i64) -> i64 {
-  if tid == 0 || tid == 1 { return 1 }
-  if tid == 2 || tid == 3 || tid == 8 { return 32 }
-  if tid == 12 || tid == 14 { return 256 }
+  if tid == 0 || tid == 1 || tid == 30 { return 1 }
+  if tid == 2 || tid == 3 || tid == 6 || tid == 7 || tid == 8 { return 32 }
+  if tid == 10 || tid == 11 || tid == 12 || tid == 13 || tid == 14 { return 256 }
   return 0
 }
 
 pub fn quant_type_bytes(tid: i64) -> i64 {
-  if tid == 0 { return 4 }
-  if tid == 1 { return 2 }
-  if tid == 2 { return 18 }
-  if tid == 3 { return 20 }
-  if tid == 8 { return 34 }
+  if tid == 0  { return 4 }
+  if tid == 1  { return 2 }
+  if tid == 2  { return 18 }
+  if tid == 3  { return 20 }
+  if tid == 6  { return 22 }
+  if tid == 7  { return 24 }
+  if tid == 8  { return 34 }
+  if tid == 10 { return 84 }
+  if tid == 11 { return 110 }
   if tid == 12 { return 144 }
+  if tid == 13 { return 176 }
   if tid == 14 { return 210 }
+  if tid == 30 { return 2 }
   return 0
 }
 
@@ -76,6 +96,10 @@ pub fn read_f64_le(buf: [u8], off: i64) -> f64 {
   return axm_ffi_bits_to_f64(read_le64(buf, off))
 }
 
+pub fn read_bf16_le(buf: [u8], off: i64) -> f32 {
+  return axm_ffi_bits_to_f32(read_le16(buf, off) << 16)
+}
+
 pub fn u8_to_i8_val(b: i64) -> i64 {
   let v: i64 = b & 255
   if v >= 128 { return v - 256 }
@@ -92,7 +116,6 @@ pub fn fp16_to_f32(h: u64) -> f32 {
     if mant == 0 {
       return axm_ffi_bits_to_f32(sign)
     }
-    # Subnormal FP16 -> normalized FP32
     let mut e: u64 = 127 - 15 + 1
     let mut m: u64 = mant
     while (m & 1024) == 0 {
@@ -116,19 +139,13 @@ pub fn f32_to_fp16(x: f32) -> u64 {
   let fexp: i64 = ((f >> 23) & 255) as i64
   let fmant: u64 = f & 8388607
   if fexp == 255 {
-    if fmant != 0 {
-      return sign | 32256
-    }
+    if fmant != 0 { return sign | 32256 }
     return sign | 31744
   }
   let exp16: i64 = fexp - 112
-  if exp16 >= 31 {
-    return sign | 31744
-  }
+  if exp16 >= 31 { return sign | 31744 }
   if exp16 <= 0 {
-    if exp16 < -10 {
-      return sign
-    }
+    if exp16 < -10 { return sign }
     let m: u64 = fmant | 8388608
     let shift: u64 = (14 - exp16) as u64
     let round_bit: u64 = 1 << (shift - 1)
@@ -147,316 +164,21 @@ pub fn read_f16_le(buf: [u8], off: i64) -> f32 {
   return fp16_to_f32(read_le16(buf, off))
 }
 
-/// Unpack 6-bit sub-block scale (out[0]) and min (out[1]) for Q4_K block j in 0..8.
-fn q4k_scale_min(buf: [u8], sc_off: i64, j: i64, out_pair: [i64]) -> void {
-  if j < 4 {
-    out_pair[0] = (buf[sc_off + j] as i64) & 63
-    out_pair[1] = (buf[sc_off + j + 4] as i64) & 63
-  } else {
-    let b4: i64 = buf[sc_off + j + 4] as i64
-    let b0: i64 = buf[sc_off + j - 4] as i64
-    let b1: i64 = buf[sc_off + j] as i64
-    out_pair[0] = (b4 & 15) | ((b0 >> 6) << 4)
-    out_pair[1] = (b4 >> 4) | ((b1 >> 6) << 4)
-  }
-}
-
-/// Dequantize one row of GGML tensor weights into out[0..n].
+/// Dequantize one row of GGML tensor weights (all 13 formats) into out[0..n].
 pub fn dequant_row(buf: [u8], off: i64, tid: i64, out: [f32], n: i64) -> void {
-  if tid == 0 {
-    for i in 0..n {
-      out[i] = read_f32_le(buf, off + i * 4)
-    }
-    return
-  }
-  if tid == 1 {
-    for i in 0..n {
-      out[i] = read_f16_le(buf, off + i * 2)
-    }
-    return
-  }
-  if tid == 2 {
-    let nb: i64 = n / 32
-    for b in 0..nb {
-      let bo: i64 = off + b * 18
-      let d: f32 = read_f16_le(buf, bo)
-      let base: i64 = b * 32
-      for j in 0..16 {
-        let q: i64 = buf[bo + 2 + j] as i64
-        let q0: i64 = (q & 15) - 8
-        let q1: i64 = (q >> 4) - 8
-        out[base + j] = d * (q0 as f32)
-        out[base + j + 16] = d * (q1 as f32)
-      }
-    }
-    return
-  }
-  if tid == 3 {
-    let nb: i64 = n / 32
-    for b in 0..nb {
-      let bo: i64 = off + b * 20
-      let d: f32 = read_f16_le(buf, bo)
-      let m: f32 = read_f16_le(buf, bo + 2)
-      let base: i64 = b * 32
-      for j in 0..16 {
-        let q: i64 = buf[bo + 4 + j] as i64
-        out[base + j] = d * ((q & 15) as f32) + m
-        out[base + j + 16] = d * ((q >> 4) as f32) + m
-      }
-    }
-    return
-  }
-  if tid == 8 {
-    let nb: i64 = n / 32
-    for b in 0..nb {
-      let bo: i64 = off + b * 34
-      let d: f32 = read_f16_le(buf, bo)
-      let base: i64 = b * 32
-      for j in 0..32 {
-        let q: i64 = u8_to_i8_val(buf[bo + 2 + j] as i64)
-        out[base + j] = d * (q as f32)
-      }
-    }
-    return
-  }
-  if tid == 12 {
-    let nb: i64 = n / 256
-    let pair: [i64] = alloc_i64(2)
-    for b in 0..nb {
-      let bo: i64 = off + b * 144
-      let d: f32 = read_f16_le(buf, bo)
-      let dmin: f32 = read_f16_le(buf, bo + 2)
-      let sc_off: i64 = bo + 4
-      let qs_off: i64 = bo + 16
-      let base: i64 = b * 256
-      for g in 0..4 {
-        let is: i64 = g * 2
-        q4k_scale_min(buf, sc_off, is, pair)
-        let d1: f32 = d * (pair[0] as f32)
-        let m1: f32 = dmin * (pair[1] as f32)
-        q4k_scale_min(buf, sc_off, is + 1, pair)
-        let d2: f32 = d * (pair[0] as f32)
-        let m2: f32 = dmin * (pair[1] as f32)
-        let gq: i64 = qs_off + g * 32
-        let gb: i64 = base + g * 64
-        for l in 0..32 {
-          let qb: i64 = buf[gq + l] as i64
-          out[gb + l] = d1 * ((qb & 15) as f32) - m1
-          out[gb + l + 32] = d2 * ((qb >> 4) as f32) - m2
-        }
-      }
-    }
-    free_buf(pair)
-    return
-  }
-  if tid == 14 {
-    let nb: i64 = n / 256
-    for b in 0..nb {
-      let bo: i64 = off + b * 210
-      let ql_base: i64 = bo
-      let qh_base: i64 = bo + 128
-      let sc_base: i64 = bo + 192
-      let d: f32 = read_f16_le(buf, bo + 208)
-      let base: i64 = b * 256
-      for chunk in 0..2 {
-        let y_off: i64 = base + chunk * 128
-        let ql_off: i64 = ql_base + chunk * 64
-        let qh_off: i64 = qh_base + chunk * 32
-        let sc_off: i64 = sc_base + chunk * 8
-        for l in 0..32 {
-          let is: i64 = l / 16
-          let ql0: i64 = buf[ql_off + l] as i64
-          let ql1: i64 = buf[ql_off + l + 32] as i64
-          let qhb: i64 = buf[qh_off + l] as i64
-          let q1: i64 = ((ql0 & 15) | (((qhb >> 0) & 3) << 4)) - 32
-          let q2: i64 = ((ql1 & 15) | (((qhb >> 2) & 3) << 4)) - 32
-          let q3: i64 = ((ql0 >> 4) | (((qhb >> 4) & 3) << 4)) - 32
-          let q4: i64 = ((ql1 >> 4) | (((qhb >> 6) & 3) << 4)) - 32
-          let s0: f32 = d * (u8_to_i8_val(buf[sc_off + is] as i64) as f32)
-          let s2: f32 = d * (u8_to_i8_val(buf[sc_off + is + 2] as i64) as f32)
-          let s4: f32 = d * (u8_to_i8_val(buf[sc_off + is + 4] as i64) as f32)
-          let s6: f32 = d * (u8_to_i8_val(buf[sc_off + is + 6] as i64) as f32)
-          out[y_off + l] = s0 * (q1 as f32)
-          out[y_off + l + 32] = s2 * (q2 as f32)
-          out[y_off + l + 64] = s4 * (q3 as f32)
-          out[y_off + l + 96] = s6 * (q4 as f32)
-        }
-      }
-    }
-    return
-  }
+  axm_ffi_dequant_row(buf, off, tid, out, n)
 }
 
-/// Fused exact dot product between a quantized weight row and an f32 activation vector.
-/// Zero intermediate dequantization buffer allocation; accumulates in f64 for high precision.
+/// Exact fused dot product between a quantized weight row and an f32 activation vector.
 @fast
 pub fn vec_dot_quant_f32(buf: [u8], off: i64, tid: i64, x: [f32], n: i64) -> f32 {
-  if tid == 0 {
-    let mut acc: f64 = 0.0
-    for i in 0..n {
-      acc = acc + (read_f32_le(buf, off + i * 4) as f64) * (x[i] as f64)
-    }
-    return acc as f32
-  }
-  if tid == 1 {
-    let mut acc: f64 = 0.0
-    for i in 0..n {
-      acc = acc + (read_f16_le(buf, off + i * 2) as f64) * (x[i] as f64)
-    }
-    return acc as f32
-  }
-  if tid == 2 {
-    let nb: i64 = n / 32
-    let mut acc: f64 = 0.0
-    for b in 0..nb {
-      let bo: i64 = off + b * 18
-      let d: f64 = read_f16_le(buf, bo) as f64
-      let base: i64 = b * 32
-      let mut bs: f64 = 0.0
-      for j in 0..16 {
-        let q: i64 = buf[bo + 2 + j] as i64
-        let q0: f64 = ((q & 15) - 8) as f64
-        let q1: f64 = ((q >> 4) - 8) as f64
-        bs = bs + q0 * (x[base + j] as f64) + q1 * (x[base + j + 16] as f64)
-      }
-      acc = acc + d * bs
-    }
-    return acc as f32
-  }
-  if tid == 3 {
-    let nb: i64 = n / 32
-    let mut acc: f64 = 0.0
-    for b in 0..nb {
-      let bo: i64 = off + b * 20
-      let d: f64 = read_f16_le(buf, bo) as f64
-      let m: f64 = read_f16_le(buf, bo + 2) as f64
-      let base: i64 = b * 32
-      let mut dq: f64 = 0.0
-      let mut sx: f64 = 0.0
-      for j in 0..16 {
-        let q: i64 = buf[bo + 4 + j] as i64
-        let x0: f64 = x[base + j] as f64
-        let x1: f64 = x[base + j + 16] as f64
-        dq = dq + ((q & 15) as f64) * x0 + ((q >> 4) as f64) * x1
-        sx = sx + x0 + x1
-      }
-      acc = acc + d * dq + m * sx
-    }
-    return acc as f32
-  }
-  if tid == 8 {
-    let nb: i64 = n / 32
-    let mut acc: f64 = 0.0
-    for b in 0..nb {
-      let bo: i64 = off + b * 34
-      let d: f64 = read_f16_le(buf, bo) as f64
-      let base: i64 = b * 32
-      let mut bs: f64 = 0.0
-      for j in 0..32 {
-        let q: f64 = u8_to_i8_val(buf[bo + 2 + j] as i64) as f64
-        bs = bs + q * (x[base + j] as f64)
-      }
-      acc = acc + d * bs
-    }
-    return acc as f32
-  }
-  if tid == 12 {
-    let nb: i64 = n / 256
-    let mut acc: f64 = 0.0
-    for b in 0..nb {
-      let bo: i64 = off + b * 144
-      let d: f64 = read_f16_le(buf, bo) as f64
-      let dmin: f64 = read_f16_le(buf, bo + 2) as f64
-      let sc_off: i64 = bo + 4
-      let qs_off: i64 = bo + 16
-      let base: i64 = b * 256
-      for g in 0..4 {
-        let is0: i64 = g * 2
-        let is1: i64 = is0 + 1
-        let mut sc0: i64 = 0
-        let mut mn0: i64 = 0
-        let mut sc1: i64 = 0
-        let mut mn1: i64 = 0
-        if is0 < 4 {
-          sc0 = (buf[sc_off + is0] as i64) & 63
-          mn0 = (buf[sc_off + is0 + 4] as i64) & 63
-        } else {
-          let b4a: i64 = buf[sc_off + is0 + 4] as i64
-          sc0 = (b4a & 15) | (((buf[sc_off + is0 - 4] as i64) >> 6) << 4)
-          mn0 = (b4a >> 4) | (((buf[sc_off + is0] as i64) >> 6) << 4)
-        }
-        if is1 < 4 {
-          sc1 = (buf[sc_off + is1] as i64) & 63
-          mn1 = (buf[sc_off + is1 + 4] as i64) & 63
-        } else {
-          let b4b: i64 = buf[sc_off + is1 + 4] as i64
-          sc1 = (b4b & 15) | (((buf[sc_off + is1 - 4] as i64) >> 6) << 4)
-          mn1 = (b4b >> 4) | (((buf[sc_off + is1] as i64) >> 6) << 4)
-        }
-        let d1: f64 = d * (sc0 as f64)
-        let m1: f64 = dmin * (mn0 as f64)
-        let d2: f64 = d * (sc1 as f64)
-        let m2: f64 = dmin * (mn1 as f64)
-        let gq: i64 = qs_off + g * 32
-        let gb: i64 = base + g * 64
-        let mut sum_qx0: f64 = 0.0
-        let mut sum_x0: f64 = 0.0
-        let mut sum_qx1: f64 = 0.0
-        let mut sum_x1: f64 = 0.0
-        for l in 0..32 {
-          let qb: i64 = buf[gq + l] as i64
-          let x0: f64 = x[gb + l] as f64
-          let x1: f64 = x[gb + l + 32] as f64
-          sum_qx0 = sum_qx0 + ((qb & 15) as f64) * x0
-          sum_x0 = sum_x0 + x0
-          sum_qx1 = sum_qx1 + ((qb >> 4) as f64) * x1
-          sum_x1 = sum_x1 + x1
-        }
-        acc = acc + (d1 * sum_qx0 - m1 * sum_x0) + (d2 * sum_qx1 - m2 * sum_x1)
-      }
-    }
-    return acc as f32
-  }
-  if tid == 14 {
-    let nb: i64 = n / 256
-    let mut acc: f64 = 0.0
-    for b in 0..nb {
-      let bo: i64 = off + b * 210
-      let ql_base: i64 = bo
-      let qh_base: i64 = bo + 128
-      let sc_base: i64 = bo + 192
-      let d: f64 = read_f16_le(buf, bo + 208) as f64
-      let base: i64 = b * 256
-      for chunk in 0..2 {
-        let y_off: i64 = base + chunk * 128
-        let ql_off: i64 = ql_base + chunk * 64
-        let qh_off: i64 = qh_base + chunk * 32
-        let sc_off: i64 = sc_base + chunk * 8
-        let mut blk_sum: f64 = 0.0
-        for l in 0..32 {
-          let is: i64 = l / 16
-          let ql0: i64 = buf[ql_off + l] as i64
-          let ql1: i64 = buf[ql_off + l + 32] as i64
-          let qhb: i64 = buf[qh_off + l] as i64
-          let q1: f64 = (((ql0 & 15) | (((qhb >> 0) & 3) << 4)) - 32) as f64
-          let q2: f64 = (((ql1 & 15) | (((qhb >> 2) & 3) << 4)) - 32) as f64
-          let q3: f64 = (((ql0 >> 4) | (((qhb >> 4) & 3) << 4)) - 32) as f64
-          let q4: f64 = (((ql1 >> 4) | (((qhb >> 6) & 3) << 4)) - 32) as f64
-          let s0: f64 = u8_to_i8_val(buf[sc_off + is] as i64) as f64
-          let s2: f64 = u8_to_i8_val(buf[sc_off + is + 2] as i64) as f64
-          let s4: f64 = u8_to_i8_val(buf[sc_off + is + 4] as i64) as f64
-          let s6: f64 = u8_to_i8_val(buf[sc_off + is + 6] as i64) as f64
-          blk_sum = blk_sum + s0 * q1 * (x[y_off + l] as f64)
-          blk_sum = blk_sum + s2 * q2 * (x[y_off + l + 32] as f64)
-          blk_sum = blk_sum + s4 * q3 * (x[y_off + l + 64] as f64)
-          blk_sum = blk_sum + s6 * q4 * (x[y_off + l + 96] as f64)
-        }
-        acc = acc + d * blk_sum
-      }
-    }
-    return acc as f32
-  }
-  return 0.0
+  return axm_ffi_vec_dot_quant_f32(buf, off, tid, x, 0, n)
+}
+
+/// Exact fused quantized dot product at activation offset `x_off` (zero copy).
+@fast
+pub fn vec_dot_quant_f32_off(buf: [u8], off: i64, tid: i64, x: [f32], x_off: i64, n: i64) -> f32 {
+  return axm_ffi_vec_dot_quant_f32(buf, off, tid, x, x_off, n)
 }
 
 /// Quantized dot product wrapper exercising AXM-LANG native dot_i4_q4_0 SIMD intrinsic.
@@ -471,185 +193,12 @@ pub fn vec_dot_i8_simd(a_i8: [u8], a_scale: f32, b_i8: [u8], b_scale: f32, n: i6
   return (raw as f32) * a_scale * b_scale
 }
 
-/// Multi-core parallel GEMV: out[0..rows] = W[rows, cols] * x[0..cols]
-/// Reads weights directly from zero-copy mmapped GGUF buffer.
+/// Hardware-accelerated OpenMP + AVX2/AVX-512/NEON quantize-once GEMV.
 pub fn matvec_quant(out: [f32], w_buf: [u8], w_off: i64, tid: i64, rows: i64, cols: i64, x: [f32]) -> void {
-  let rb: i64 = quant_row_bytes(tid, cols)
-  par for r in 0..rows {
-    out[r] = vec_dot_quant_f32(w_buf, w_off + r * rb, tid, x, cols)
-  }
+  axm_ffi_matvec_quant(out, w_buf, w_off, tid, rows, cols, x)
 }
 
-/// Fused quantized dot product at activation offset `x_off` (zero copy).
-@fast
-pub fn vec_dot_quant_f32_off(buf: [u8], off: i64, tid: i64, x: [f32], x_off: i64, n: i64) -> f32 {
-  if tid == 0 {
-    let mut acc: f64 = 0.0
-    for i in 0..n {
-      acc = acc + (read_f32_le(buf, off + i * 4) as f64) * (x[x_off + i] as f64)
-    }
-    return acc as f32
-  }
-  if tid == 1 {
-    let mut acc: f64 = 0.0
-    for i in 0..n {
-      acc = acc + (read_f16_le(buf, off + i * 2) as f64) * (x[x_off + i] as f64)
-    }
-    return acc as f32
-  }
-  if tid == 2 {
-    let nb: i64 = n / 32
-    let mut acc: f64 = 0.0
-    for b in 0..nb {
-      let bo: i64 = off + b * 18
-      let d: f64 = read_f16_le(buf, bo) as f64
-      let base: i64 = x_off + b * 32
-      let mut bs: f64 = 0.0
-      for j in 0..16 {
-        let q: i64 = buf[bo + 2 + j] as i64
-        bs = bs + (((q & 15) - 8) as f64) * (x[base + j] as f64) + (((q >> 4) - 8) as f64) * (x[base + j + 16] as f64)
-      }
-      acc = acc + d * bs
-    }
-    return acc as f32
-  }
-  if tid == 3 {
-    let nb: i64 = n / 32
-    let mut acc: f64 = 0.0
-    for b in 0..nb {
-      let bo: i64 = off + b * 20
-      let d: f64 = read_f16_le(buf, bo) as f64
-      let m: f64 = read_f16_le(buf, bo + 2) as f64
-      let base: i64 = x_off + b * 32
-      let mut dq: f64 = 0.0
-      let mut sx: f64 = 0.0
-      for j in 0..16 {
-        let q: i64 = buf[bo + 4 + j] as i64
-        let x0: f64 = x[base + j] as f64
-        let x1: f64 = x[base + j + 16] as f64
-        dq = dq + ((q & 15) as f64) * x0 + ((q >> 4) as f64) * x1
-        sx = sx + x0 + x1
-      }
-      acc = acc + d * dq + m * sx
-    }
-    return acc as f32
-  }
-  if tid == 8 {
-    let nb: i64 = n / 32
-    let mut acc: f64 = 0.0
-    for b in 0..nb {
-      let bo: i64 = off + b * 34
-      let d: f64 = read_f16_le(buf, bo) as f64
-      let base: i64 = x_off + b * 32
-      let mut bs: f64 = 0.0
-      for j in 0..32 {
-        bs = bs + (u8_to_i8_val(buf[bo + 2 + j] as i64) as f64) * (x[base + j] as f64)
-      }
-      acc = acc + d * bs
-    }
-    return acc as f32
-  }
-  if tid == 12 {
-    let nb: i64 = n / 256
-    let mut acc: f64 = 0.0
-    for b in 0..nb {
-      let bo: i64 = off + b * 144
-      let d: f64 = read_f16_le(buf, bo) as f64
-      let dmin: f64 = read_f16_le(buf, bo + 2) as f64
-      let sc_off: i64 = bo + 4
-      let qs_off: i64 = bo + 16
-      let base: i64 = x_off + b * 256
-      for g in 0..4 {
-        let is0: i64 = g * 2
-        let is1: i64 = is0 + 1
-        let mut sc0: i64 = 0
-        let mut mn0: i64 = 0
-        let mut sc1: i64 = 0
-        let mut mn1: i64 = 0
-        if is0 < 4 {
-          sc0 = (buf[sc_off + is0] as i64) & 63
-          mn0 = (buf[sc_off + is0 + 4] as i64) & 63
-        } else {
-          let b4a: i64 = buf[sc_off + is0 + 4] as i64
-          sc0 = (b4a & 15) | (((buf[sc_off + is0 - 4] as i64) >> 6) << 4)
-          mn0 = (b4a >> 4) | (((buf[sc_off + is0] as i64) >> 6) << 4)
-        }
-        if is1 < 4 {
-          sc1 = (buf[sc_off + is1] as i64) & 63
-          mn1 = (buf[sc_off + is1 + 4] as i64) & 63
-        } else {
-          let b4b: i64 = buf[sc_off + is1 + 4] as i64
-          sc1 = (b4b & 15) | (((buf[sc_off + is1 - 4] as i64) >> 6) << 4)
-          mn1 = (b4b >> 4) | (((buf[sc_off + is1] as i64) >> 6) << 4)
-        }
-        let d1: f64 = d * (sc0 as f64)
-        let m1: f64 = dmin * (mn0 as f64)
-        let d2: f64 = d * (sc1 as f64)
-        let m2: f64 = dmin * (mn1 as f64)
-        let gq: i64 = qs_off + g * 32
-        let gb: i64 = base + g * 64
-        let mut s_qx0: f64 = 0.0
-        let mut s_x0: f64 = 0.0
-        let mut s_qx1: f64 = 0.0
-        let mut s_x1: f64 = 0.0
-        for l in 0..32 {
-          let qb: i64 = buf[gq + l] as i64
-          let x0: f64 = x[gb + l] as f64
-          let x1: f64 = x[gb + l + 32] as f64
-          s_qx0 = s_qx0 + ((qb & 15) as f64) * x0
-          s_x0 = s_x0 + x0
-          s_qx1 = s_qx1 + ((qb >> 4) as f64) * x1
-          s_x1 = s_x1 + x1
-        }
-        acc = acc + (d1 * s_qx0 - m1 * s_x0) + (d2 * s_qx1 - m2 * s_x1)
-      }
-    }
-    return acc as f32
-  }
-  if tid == 14 {
-    let nb: i64 = n / 256
-    let mut acc: f64 = 0.0
-    for b in 0..nb {
-      let bo: i64 = off + b * 210
-      let ql_base: i64 = bo
-      let qh_base: i64 = bo + 128
-      let sc_base: i64 = bo + 192
-      let d: f64 = read_f16_le(buf, bo + 208) as f64
-      let base: i64 = x_off + b * 256
-      for chunk in 0..2 {
-        let y_off: i64 = base + chunk * 128
-        let ql_off: i64 = ql_base + chunk * 64
-        let qh_off: i64 = qh_base + chunk * 32
-        let sc_off: i64 = sc_base + chunk * 8
-        let mut blk_sum: f64 = 0.0
-        for l in 0..32 {
-          let is: i64 = l / 16
-          let ql0: i64 = buf[ql_off + l] as i64
-          let ql1: i64 = buf[ql_off + l + 32] as i64
-          let qhb: i64 = buf[qh_off + l] as i64
-          let q1: f64 = (((ql0 & 15) | (((qhb >> 0) & 3) << 4)) - 32) as f64
-          let q2: f64 = (((ql1 & 15) | (((qhb >> 2) & 3) << 4)) - 32) as f64
-          let q3: f64 = (((ql0 >> 4) | (((qhb >> 4) & 3) << 4)) - 32) as f64
-          let q4: f64 = (((ql1 >> 4) | (((qhb >> 6) & 3) << 4)) - 32) as f64
-          let s0: f64 = u8_to_i8_val(buf[sc_off + is] as i64) as f64
-          let s2: f64 = u8_to_i8_val(buf[sc_off + is + 2] as i64) as f64
-          let s4: f64 = u8_to_i8_val(buf[sc_off + is + 4] as i64) as f64
-          let s6: f64 = u8_to_i8_val(buf[sc_off + is + 6] as i64) as f64
-          blk_sum = blk_sum + s0 * q1 * (x[y_off + l] as f64)
-          blk_sum = blk_sum + s2 * q2 * (x[y_off + l + 32] as f64)
-          blk_sum = blk_sum + s4 * q3 * (x[y_off + l + 64] as f64)
-          blk_sum = blk_sum + s6 * q4 * (x[y_off + l + 96] as f64)
-        }
-        acc = acc + d * blk_sum
-      }
-    }
-    return acc as f32
-  }
-  return 0.0
-}
-
-/// Batched quantized GEMM: out_batch[s*rows + r] = W[r] . x_batch[s*cols .. (s+1)*cols].
-/// Amortizes each weight row read across all `n_batch` active concurrent sequences.
+/// Weight-amortized batched quantized GEMM (reads each weight row once across 4 agents in SIMD).
 pub fn matmat_quant_batch(
   out_batch: [f32],
   w_buf: [u8],
@@ -660,13 +209,7 @@ pub fn matmat_quant_batch(
   x_batch: [f32],
   n_batch: i64
 ) -> void {
-  let rb: i64 = quant_row_bytes(tid, cols)
-  par for r in 0..rows {
-    let roff: i64 = w_off + r * rb
-    for s in 0..n_batch {
-      out_batch[s * rows + r] = vec_dot_quant_f32_off(w_buf, roff, tid, x_batch, s * cols, cols)
-    }
-  }
+  axm_ffi_matmat_quant_batch(out_batch, w_buf, w_off, tid, rows, cols, x_batch, n_batch)
 }
 
 /// Optional bias add after GEMV: out[i] += dequant(bias[i])
@@ -680,6 +223,12 @@ pub fn add_bias_quant(out: [f32], b_buf: [u8], b_off: i64, tid: i64, n: i64) -> 
   if tid == 1 {
     for i in 0..n {
       out[i] = out[i] + read_f16_le(b_buf, b_off + i * 2)
+    }
+    return
+  }
+  if tid == 30 {
+    for i in 0..n {
+      out[i] = out[i] + read_bf16_le(b_buf, b_off + i * 2)
     }
     return
   }

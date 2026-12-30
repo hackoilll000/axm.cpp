@@ -1,9 +1,9 @@
 {
   "name": "axmcpp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
-  "description": "Standalone 271 KB all-device local LLM inference engine written in AXM-LANG.",
+  "description": "Standalone 351 KB all-device local LLM inference engine written in AXM-LANG.",
   "author": "Ayush Mondal (TRB FireOps)",
   "license": "Apache-2.0",
   "scripts": {
@@ -11,6 +11,6 @@
     "start": "node scripts/preview.mjs",
     "build": "bash scripts/build.sh",
     "test": "bash tests/run_tests.sh",
-    "lint": "bash -n scripts/build.sh scripts/build_all.sh tests/run_tests.sh tests/test_phase2.sh tests/test_phase3.sh install.sh && node --check scripts/preview.mjs"
+    "lint": "bash -n scripts/build.sh scripts/build_all.sh tests/run_tests.sh tests/test_phase2.sh tests/test_phase3.sh tests/test_v040_real.sh install.sh && node --check scripts/preview.mjs"
   }
 }

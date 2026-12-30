@@ -2,6 +2,22 @@
 
 All notable changes to **AXM.cpp** are documented in this file. The project adheres to Semantic Versioning.
 
+## [0.4.0] — Real-World HF Compatibility, SIMD Turbo, Anthropic API & SSD Prefix Cache
+
+### Added
+- **GPT-2 Byte-Level BPE & Auto Chat Templates (`src/tokenizer.axm`, `src/gguf.axm`, `src/main.axm`)**: Exact 256-entry bijective `bytes_to_unicode` / `unicode_to_bytes` tables (`0x20 <-> U+0120 'Ġ'`, `0x0A <-> U+010A 'Ċ'`), atomic special token scanning, auto-detected `ChatML` / `Llama-3` / `Gemma` templates, `tokenizer.ggml.add_bos_token` parsing, `--chat` flag on `axmcpp run`, and standalone `axmcpp test-gpt2-bpe` self-test.
+- **6 New GGML Quantization Types (`ffi/axm_ffi.c`, `src/quant.axm`, `src/tensor.axm`, `src/scheduler.axm`)**: Exact layouts, `dequant_row`, `vec_dot`, and `BF16` norm/bias handling for `Q5_0 (6)`, `Q5_1 (7)`, `Q2_K (10)`, `Q3_K (11)`, `Q5_K (13)`, and `BF16 (30)` — bringing total supported GGML types to 13 (`0` UNKNOWN tensors on unmodified `SmolLM2-135M-Instruct-Q4_K_M.gguf`).
+- **Vectorized AVX-512F/AVX2/F16C/FMA & ARM NEON SIMD Kernels (`ffi/axm_ffi.c`)**: Quantize-once `Q8_0` / `Q8_K` integer dot kernels with stack buffers (`cols <= 32768`, zero malloc), OpenMP row parallelism, and 4-way weight-amortized batched GEMM (`axm_ffi_matmat_quant_batch`).
+- **Anthropic Messages API (`src/server.axm`)**: `POST /v1/messages` supporting string or array-of-text-block `system` and `messages[].content`, non-streaming JSON, full 6-event SSE streaming (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`), and CORS headers (`x-api-key`, `anthropic-version`).
+- **Persistent SSD Prefix KV-Cache (`src/prefix_cache.axm`, `ffi/axm_ffi.c`, `src/kv_paged.axm`, `src/main.axm`)**: `--kv-cache-dir <dir>` stores completed 16-token KV pages atomically as mode-`0600` `.kvb` files with magic `AXMKVB01`, model fingerprint, geometry checks, and 16-token equality verification; reloads cached prefixes across server restarts.
+- **64-Agent Continuous Batching (`src/scheduler.axm`)**: Raised concurrent scheduler slot cap from `32` to `64` (`--agents 64`).
+- **v0.4.0 Verification Suite (`tests/test_v040_real.sh`)**: Verifies GPT-2 BPE round-trip, all 6 new quant types vs Python reference, unmodified HF `SmolLM2-135M-Instruct-Q4_K_M.gguf` chat output, Anthropic JSON+SSE, `0600` SSD `.kvb` restart reload, and 64-agent zero-leak batching.
+
+### Changed
+- Expanded `rope_neox` detection to include `phi3`, `starcoder2`, `qwen2moe`, `olmo2`, and `falcon` while preserving interleaved RoPE for Llama/SmolLM2.
+- Upgraded `GET /health` to expose `version: "0.4.0"`, `chat_template_family`, `simd_caps`, `kv_cache_dir_enabled`, `disk_prefix_hits`, and `disk_prefix_saves`.
+- Stripped release binary (`build/axmcpp`, Linux x86_64) is `359,352 B` (`351 KB`) with zero C compiler warnings (`-Wall -Wextra -Werror`).
+
 ## [0.3.0] — Phase 3: Production & All-Device Layer
 
 ### Added

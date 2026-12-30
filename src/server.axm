@@ -1,10 +1,11 @@
-/// AXM.cpp Phase 3 — Zero-Dependency OpenAI-Compatible HTTP/SSE Server (Pure AXM-LANG)
+/// AXM.cpp v0.4.0 — Zero-Dependency OpenAI & Anthropic Compatible HTTP/SSE Server (Pure AXM-LANG)
 /// Endpoints:
 ///   GET  /health
 ///   GET  /v1/models
 ///   POST /v1/completions        (JSON & stream:true SSE)
-///   POST /v1/chat/completions   (chat_template, JSON & stream:true SSE, response_format json_object)
-/// Backed by Phase 2 Paged KV-Cache + Automatic Prefix Caching (+ optional JSON grammar masker).
+///   POST /v1/chat/completions   (auto chat_template, JSON & stream:true SSE, response_format json_object)
+///   POST /v1/messages           (Anthropic Messages API, JSON & stream:true SSE)
+/// Backed by 16-token Paged KV-Cache + RAM/SSD Prefix Caching (+ optional JSON grammar masker).
 /// License: Apache-2.0
 
 import "src/ffi.axm"
@@ -80,6 +81,18 @@ fn send_sse_headers(fd: i64) -> void {
 fn send_sse_data(fd: i64, payload: str) -> void {
   let sb: StrBuf = strbuf_with_capacity(str_len(payload) + 16)
   strbuf_push(sb, "data: ")
+  strbuf_push(sb, payload)
+  strbuf_push(sb, "\n\n")
+  let frame: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  send_all(fd, frame)
+}
+
+fn send_sse_event(fd: i64, ev_name: str, payload: str) -> void {
+  let sb: StrBuf = strbuf_with_capacity(str_len(ev_name) + str_len(payload) + 28)
+  strbuf_push(sb, "event: ")
+  strbuf_push(sb, ev_name)
+  strbuf_push(sb, "\ndata: ")
   strbuf_push(sb, payload)
   strbuf_push(sb, "\n\n")
   let frame: str = strbuf_finish(sb)
@@ -210,60 +223,155 @@ fn json_wants_json_object(body: str) -> bool {
   return str_eq(t, "json_object")
 }
 
-/// Extract concatenated chat prompt formatted for the model's architecture / chat template.
-fn extract_chat_prompt(arch_id: i64, body: str) -> str {
+/// Find the closing ']' or '}' matching the opening delimiter at `start`, respecting JSON strings.
+fn json_find_matching_end(body: str, start: i64, open_b: i64, close_b: i64) -> i64 {
+  let n: i64 = str_len(body)
+  let mut depth: i64 = 0
+  let mut in_str: bool = false
+  let mut esc: bool = false
+  let mut p: i64 = start
+  while p < n {
+    let c: i64 = axm_ffi_str_byte_at(body, p)
+    if in_str {
+      if esc {
+        esc = false
+      } else if c == 92 {
+        esc = true
+      } else if c == 34 {
+        in_str = false
+      }
+    } else {
+      if c == 34 {
+        in_str = true
+      } else if c == open_b {
+        depth = depth + 1
+      } else if c == close_b {
+        depth = depth - 1
+        if depth == 0 { return p }
+      }
+    }
+    p = p + 1
+  }
+  return n - 1
+}
+
+/// Read a JSON string OR concatenate `"text"` fields from an array of `{"type":"text","text":"..."}` blocks.
+fn json_read_text_or_blocks(body: str, vpos: i64) -> str {
+  let n: i64 = str_len(body)
+  if vpos < 0 || vpos >= n { return "" }
+  let ch: i64 = axm_ffi_str_byte_at(body, vpos)
+  if ch == 34 {
+    return json_read_string_at(body, vpos)
+  }
+  if ch == 91 {
+    let end_p: i64 = json_find_matching_end(body, vpos, 91, 93)
+    let arr_sub: str = str_substr(body, vpos, end_p + 1)
+    let an: i64 = str_len(arr_sub)
+    let sb: StrBuf = strbuf_with_capacity(128)
+    let mut cur: i64 = 0
+    let mut first: bool = true
+    while cur < an {
+      let tidx: i64 = str_index_of(arr_sub, "\"text\"", cur)
+      if tidx < 0 { break }
+      let tcolon: i64 = skip_json_ws(arr_sub, tidx + 6, an)
+      if tcolon < an && axm_ffi_str_byte_at(arr_sub, tcolon) == 58 {
+        let tval: i64 = skip_json_ws(arr_sub, tcolon + 1, an)
+        if tval < an && axm_ffi_str_byte_at(arr_sub, tval) == 34 {
+          if !first { strbuf_push(sb, "") }
+          strbuf_push(sb, json_read_string_at(arr_sub, tval))
+          first = false
+        }
+      }
+      cur = tidx + 6
+    }
+    let out: str = strbuf_finish(sb)
+    strbuf_free(sb)
+    return out
+  }
+  return ""
+}
+
+/// Extract concatenated chat prompt formatted for the model's detected chat_template family.
+fn extract_chat_prompt(tk: Tokenizer, body: str) -> str {
   let mpos: i64 = json_find_value_start(body, "messages")
   if mpos < 0 {
     return srv_json_get_str(body, "prompt", "")
   }
   let n: i64 = str_len(body)
+  let mut scope: str = body
+  if mpos < n && axm_ffi_str_byte_at(body, mpos) == 91 {
+    let mend: i64 = json_find_matching_end(body, mpos, 91, 93)
+    scope = str_substr(body, mpos, mend + 1)
+  } else {
+    scope = str_substr(body, mpos, n)
+  }
+  let sn: i64 = str_len(scope)
   let sb: StrBuf = strbuf_with_capacity(256)
-  let mut cur: i64 = mpos
-  while cur < n {
-    let ridx: i64 = str_index_of(body, "\"role\"", cur)
+  let mut cur: i64 = 0
+  while cur < sn {
+    let ridx: i64 = str_index_of(scope, "\"role\"", cur)
     if ridx < 0 { break }
-    let rcolon: i64 = skip_json_ws(body, ridx + 6, n)
+    let rcolon: i64 = skip_json_ws(scope, ridx + 6, sn)
     let mut role: str = "user"
-    if rcolon < n && axm_ffi_str_byte_at(body, rcolon) == 58 {
-      let rval: i64 = skip_json_ws(body, rcolon + 1, n)
-      role = json_read_string_at(body, rval)
+    if rcolon < sn && axm_ffi_str_byte_at(scope, rcolon) == 58 {
+      let rval: i64 = skip_json_ws(scope, rcolon + 1, sn)
+      role = json_read_string_at(scope, rval)
     }
-    let cidx: i64 = str_index_of(body, "\"content\"", ridx)
+    let cidx: i64 = str_index_of(scope, "\"content\"", ridx)
     if cidx < 0 { break }
-    let ccolon: i64 = skip_json_ws(body, cidx + 9, n)
+    let ccolon: i64 = skip_json_ws(scope, cidx + 9, sn)
     let mut content: str = ""
-    if ccolon < n && axm_ffi_str_byte_at(body, ccolon) == 58 {
-      let cval: i64 = skip_json_ws(body, ccolon + 1, n)
-      content = json_read_string_at(body, cval)
+    if ccolon < sn && axm_ffi_str_byte_at(scope, ccolon) == 58 {
+      let cval: i64 = skip_json_ws(scope, ccolon + 1, sn)
+      content = json_read_text_or_blocks(scope, cval)
     }
-    if arch_id == arch_qwen2() || arch_id == arch_qwen3() {
-      strbuf_push(sb, "<|im_start|>")
-      strbuf_push(sb, role)
-      strbuf_push(sb, "\n")
-      strbuf_push(sb, content)
-      strbuf_push(sb, "<|im_end|>\n")
-    } else if arch_id == arch_gemma() {
-      strbuf_push(sb, "<start_of_turn>")
-      strbuf_push(sb, role)
-      strbuf_push(sb, "\n")
-      strbuf_push(sb, content)
-      strbuf_push(sb, "<end_of_turn>\n")
-    } else {
-      strbuf_push(sb, "<|start_header_id|>")
-      strbuf_push(sb, role)
-      strbuf_push(sb, "<|end_header_id|>\n\n")
-      strbuf_push(sb, content)
-      strbuf_push(sb, "<|eot_id|>")
-    }
+    tok_chat_append_message(tk, sb, role, content)
     cur = cidx + 9
   }
-  if arch_id == arch_qwen2() || arch_id == arch_qwen3() {
-    strbuf_push(sb, "<|im_start|>assistant\n")
-  } else if arch_id == arch_gemma() {
-    strbuf_push(sb, "<start_of_turn>model\n")
-  } else {
-    strbuf_push(sb, "<|start_header_id|>assistant<|end_header_id|>\n\n")
+  tok_chat_append_assistant_prefix(tk, sb)
+  let out: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  return out
+}
+
+/// Extract Anthropic Messages API prompt (top-level `system` string/blocks + `messages[]` string/blocks).
+fn extract_anthropic_prompt(tk: Tokenizer, body: str) -> str {
+  let sb: StrBuf = strbuf_with_capacity(256)
+  let sys_pos: i64 = json_find_value_start(body, "system")
+  if sys_pos >= 0 {
+    let sys_txt: str = json_read_text_or_blocks(body, sys_pos)
+    if !str_eq(sys_txt, "") {
+      tok_chat_append_message(tk, sb, "system", sys_txt)
+    }
   }
+  let mpos: i64 = json_find_value_start(body, "messages")
+  if mpos >= 0 {
+    let n: i64 = str_len(body)
+    let mut scope: str = body
+    if mpos < n && axm_ffi_str_byte_at(body, mpos) == 91 {
+      let mend: i64 = json_find_matching_end(body, mpos, 91, 93)
+      scope = str_substr(body, mpos, mend + 1)
+    } else {
+      scope = str_substr(body, mpos, n)
+    }
+    let sn: i64 = str_len(scope)
+    let mut cur: i64 = 0
+    while cur < sn {
+      let obj_s: i64 = str_index_of(scope, "{", cur)
+      if obj_s < 0 { break }
+      let obj_e: i64 = json_find_matching_end(scope, obj_s, 123, 125)
+      let obj: str = str_substr(scope, obj_s, obj_e + 1)
+      let rpos: i64 = json_find_value_start(obj, "role")
+      let cpos: i64 = json_find_value_start(obj, "content")
+      if rpos >= 0 && cpos >= 0 {
+        let role: str = json_read_string_at(obj, rpos)
+        let content: str = json_read_text_or_blocks(obj, cpos)
+        tok_chat_append_message(tk, sb, role, content)
+      }
+      cur = obj_e + 1
+    }
+  }
+  tok_chat_append_assistant_prefix(tk, sb)
   let out: str = strbuf_finish(sb)
   strbuf_free(sb)
   return out
@@ -329,7 +437,8 @@ fn serve_generate_response(
   req_num: i64
 ) -> void {
   let prompt_ids: VecI64 = vec_i64_new()
-  tok_encode(tk, prompt, true, prompt_ids)
+  let add_bos: bool = tok_should_add_bos(tk, false, is_chat)
+  tok_encode(tk, prompt, add_bos, prompt_ids)
   let mut plen: i64 = vec_i64_len(prompt_ids)
   if plen == 0 {
     if tk.bos_id >= 0 { vec_i64_push(prompt_ids, tk.bos_id) } else { vec_i64_push(prompt_ids, 0) }
@@ -542,6 +651,209 @@ fn serve_generate_response(
   vec_i64_free(prompt_ids)
 }
 
+/// Serve Anthropic Messages API (`POST /v1/messages`) in JSON or SSE streaming format.
+fn serve_anthropic_response(
+  fd: i64,
+  m: TransformerModel,
+  g: GgufModel,
+  tk: Tokenizer,
+  pool: PagedKvPool,
+  pc: PrefixCache,
+  ws: BatchWorkspace,
+  model_id: str,
+  prompt: str,
+  max_tokens: i64,
+  scfg: SamplerConfig,
+  seed: u64,
+  stream: bool,
+  req_num: i64
+) -> void {
+  let prompt_ids: VecI64 = vec_i64_new()
+  let add_bos: bool = tok_should_add_bos(tk, false, true)
+  tok_encode(tk, prompt, add_bos, prompt_ids)
+  let mut plen: i64 = vec_i64_len(prompt_ids)
+  if plen == 0 {
+    if tk.bos_id >= 0 { vec_i64_push(prompt_ids, tk.bos_id) } else { vec_i64_push(prompt_ids, 0) }
+    plen = 1
+  }
+  if plen >= m.ctx_size { plen = m.ctx_size - 1 }
+
+  let table_stride: i64 = (m.ctx_size + 15) / 16 + 1
+  let bt: [i64] = alloc_i64(table_stride)
+  for i in 0..table_stride { bt[i] = -1 }
+
+  let p_arr: [i64] = alloc_i64(plen)
+  for i in 0..plen { p_arr[i] = vec_i64_get(prompt_ids, i) }
+
+  let matched: i64 = prefix_match_and_attach(pc, pool, bt, 0, p_arr, plen)
+  let mut parent_h: u64 = 0
+  for bi in 0..(matched / 16) {
+    parent_h = prefix_hash_block(parent_h, p_arr, bi * 16)
+  }
+
+  let s_tok: [i64] = alloc_i64(1)
+  let s_pos: [i64] = alloc_i64(1)
+  let s_idx: [i64] = alloc_i64(1)
+  let s_wb: [i64] = alloc_i64(1)
+  s_idx[0] = 0
+
+  let seq_tokens: [i64] = alloc_i64(m.ctx_size + 1)
+  for i in 0..plen { seq_tokens[i] = p_arr[i] }
+
+  for pos in matched..plen {
+    s_tok[0] = seq_tokens[pos]
+    s_pos[0] = pos
+    if !batch_forward_step(m, g, pool, pc, ws, 1, s_tok, s_pos, bt, table_stride, s_idx, s_wb) {
+      kv_release_seq(pool, bt, 0, table_stride)
+      free_buf(seq_tokens)
+      free_buf(s_wb)
+      free_buf(s_idx)
+      free_buf(s_pos)
+      free_buf(s_tok)
+      free_buf(p_arr)
+      free_buf(bt)
+      vec_i64_free(prompt_ids)
+      send_http_json(fd, "503 Service Unavailable", "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"KV cache pool exhausted\"}}")
+      return
+    }
+    if (pos % 16) == 15 {
+      let tb: [i64] = alloc_i64(16)
+      for k in 0..16 { tb[k] = seq_tokens[pos - 15 + k] }
+      parent_h = prefix_commit_completed_block(pc, pool, s_wb[0], parent_h, tb, 0)
+      free_buf(tb)
+    }
+  }
+
+  let esc_model: str = json_escape(model_id)
+  let id_sb: StrBuf = strbuf_with_capacity(32)
+  strbuf_push(id_sb, "msg_axm_")
+  strbuf_push_i64(id_sb, req_num)
+  let msg_id: str = strbuf_finish(id_sb)
+  strbuf_free(id_sb)
+
+  if stream {
+    send_sse_headers(fd)
+    let ms: StrBuf = strbuf_with_capacity(256)
+    strbuf_push(ms, "{\"type\":\"message_start\",\"message\":{\"id\":\"")
+    strbuf_push(ms, msg_id)
+    strbuf_push(ms, "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"")
+    strbuf_push(ms, esc_model)
+    strbuf_push(ms, "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+    strbuf_push_i64(ms, plen)
+    strbuf_push(ms, ",\"output_tokens\":0}}}")
+    let ms_s: str = strbuf_finish(ms)
+    strbuf_free(ms)
+    send_sse_event(fd, "message_start", ms_s)
+    send_sse_event(fd, "content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+  }
+
+  let seed_box: [u64] = alloc_i64(1) as [u64]
+  seed_box[0] = seed
+  if seed_box[0] == 0 { seed_box[0] = 0x9E3779B97F4A7C15 }
+  let history: VecI64 = vec_i64_new()
+  for i in 0..plen { vec_i64_push(history, p_arr[i]) }
+  let logits_tmp: [f32] = alloc_f32(m.vocab_size)
+  let out_sb: StrBuf = strbuf_with_capacity(256)
+
+  let mut cur_pos: i64 = plen
+  let mut comp_toks: i64 = 0
+  let mut hit_stop: bool = false
+  let mut mt: i64 = max_tokens
+  if mt <= 0 { mt = 16 }
+  if mt > 512 { mt = 512 }
+
+  for step in 0..mt {
+    for vi in 0..m.vocab_size { logits_tmp[vi] = ws.logits[vi] }
+    let nxt: i64 = sample_token(logits_tmp, m.vocab_size, scfg, seed_box, history, ws.probs, ws.idxs)
+    vec_i64_push(history, nxt)
+    if tok_is_stop_token(tk, nxt) {
+      hit_stop = true
+      break
+    }
+    let piece: str = decode_token_str_safe(tk, nxt)
+    let esc_piece: str = json_escape(piece)
+    strbuf_push(out_sb, piece)
+    comp_toks = comp_toks + 1
+
+    if stream {
+      let dsb: StrBuf = strbuf_with_capacity(str_len(esc_piece) + 128)
+      strbuf_push(dsb, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"")
+      strbuf_push(dsb, esc_piece)
+      strbuf_push(dsb, "\"}}")
+      let dstr: str = strbuf_finish(dsb)
+      strbuf_free(dsb)
+      send_sse_event(fd, "content_block_delta", dstr)
+    }
+
+    if step + 1 < mt && cur_pos < m.ctx_size {
+      seq_tokens[cur_pos] = nxt
+      s_tok[0] = nxt
+      s_pos[0] = cur_pos
+      if !batch_forward_step(m, g, pool, pc, ws, 1, s_tok, s_pos, bt, table_stride, s_idx, s_wb) {
+        break
+      }
+      if (cur_pos % 16) == 15 {
+        let tb: [i64] = alloc_i64(16)
+        for k in 0..16 { tb[k] = seq_tokens[cur_pos - 15 + k] }
+        parent_h = prefix_commit_completed_block(pc, pool, s_wb[0], parent_h, tb, 0)
+        free_buf(tb)
+      }
+      cur_pos = cur_pos + 1
+    }
+  }
+
+  let full_text: str = strbuf_finish(out_sb)
+  strbuf_free(out_sb)
+  let mut stop_reason: str = "max_tokens"
+  if hit_stop { stop_reason = "end_turn" }
+
+  if stream {
+    send_sse_event(fd, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}")
+    let mdsb: StrBuf = strbuf_with_capacity(160)
+    strbuf_push(mdsb, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"")
+    strbuf_push(mdsb, stop_reason)
+    strbuf_push(mdsb, "\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":")
+    strbuf_push_i64(mdsb, comp_toks)
+    strbuf_push(mdsb, "}}")
+    let md_s: str = strbuf_finish(mdsb)
+    strbuf_free(mdsb)
+    send_sse_event(fd, "message_delta", md_s)
+    send_sse_event(fd, "message_stop", "{\"type\":\"message_stop\"}")
+  } else {
+    let esc_text: str = json_escape(full_text)
+    let rsb: StrBuf = strbuf_with_capacity(str_len(esc_text) + 320)
+    strbuf_push(rsb, "{\"id\":\"")
+    strbuf_push(rsb, msg_id)
+    strbuf_push(rsb, "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"")
+    strbuf_push(rsb, esc_model)
+    strbuf_push(rsb, "\",\"content\":[{\"type\":\"text\",\"text\":\"")
+    strbuf_push(rsb, esc_text)
+    strbuf_push(rsb, "\"}],\"stop_reason\":\"")
+    strbuf_push(rsb, stop_reason)
+    strbuf_push(rsb, "\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+    strbuf_push_i64(rsb, plen)
+    strbuf_push(rsb, ",\"output_tokens\":")
+    strbuf_push_i64(rsb, comp_toks)
+    strbuf_push(rsb, "}}")
+    let rbody: str = strbuf_finish(rsb)
+    strbuf_free(rsb)
+    send_http_json(fd, "200 OK", rbody)
+  }
+
+  kv_release_seq(pool, bt, 0, table_stride)
+  free_buf(logits_tmp)
+  vec_i64_free(history)
+  free_buf(seed_box)
+  free_buf(seq_tokens)
+  free_buf(s_wb)
+  free_buf(s_idx)
+  free_buf(s_pos)
+  free_buf(s_tok)
+  free_buf(p_arr)
+  free_buf(bt)
+  vec_i64_free(prompt_ids)
+}
+
 /// Start the native TCP OpenAI-compatible HTTP/SSE server loop.
 pub fn run_http_server(
   m: TransformerModel,
@@ -594,15 +906,30 @@ pub fn run_http_server(
     }
 
     if str_eq(method, "OPTIONS") {
-      send_all(cfd, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n")
+      send_all(cfd, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n")
     } else if str_eq(method, "GET") && str_eq(path, "/health") {
-      let hsb: StrBuf = strbuf_with_capacity(192)
-      strbuf_push(hsb, "{\"status\":\"ok\",\"model\":\"")
+      let has_disk: bool = !str_eq(pc.disk_dir, "") && pc.model_fp != 0
+      let mut disk_str: str = "false"
+      if has_disk { disk_str = "true" }
+      let cf_name: str = tok_chat_family_name(tk.chat_family)
+      let simd_s: str = axm_ffi_simd_caps()
+      let hsb: StrBuf = strbuf_with_capacity(320)
+      strbuf_push(hsb, "{\"status\":\"ok\",\"version\":\"0.4.0\",\"model\":\"")
       strbuf_push(hsb, esc_model)
+      strbuf_push(hsb, "\",\"chat_template_family\":\"")
+      strbuf_push(hsb, cf_name)
+      strbuf_push(hsb, "\",\"simd_caps\":\"")
+      strbuf_push(hsb, json_escape(simd_s))
       strbuf_push(hsb, "\",\"agents_max\":")
       strbuf_push_i64(hsb, agents_max)
-      strbuf_push(hsb, ",\"prefix_cache_enabled\":true,\"prefix_blocks_hit\":")
+      strbuf_push(hsb, ",\"prefix_cache_enabled\":true,\"kv_cache_dir_enabled\":")
+      strbuf_push(hsb, disk_str)
+      strbuf_push(hsb, ",\"prefix_blocks_hit\":")
       strbuf_push_i64(hsb, pool.state[7])
+      strbuf_push(hsb, ",\"disk_prefix_hits\":")
+      strbuf_push_i64(hsb, pool.state[10])
+      strbuf_push(hsb, ",\"disk_prefix_saves\":")
+      strbuf_push_i64(hsb, pool.state[11])
       strbuf_push(hsb, "}")
       let hbody: str = strbuf_finish(hsb)
       strbuf_free(hsb)
@@ -619,7 +946,7 @@ pub fn run_http_server(
       let is_chat: bool = str_eq(path, "/v1/chat/completions")
       let mut prompt: str = ""
       if is_chat {
-        prompt = extract_chat_prompt(m.arch_id, body)
+        prompt = extract_chat_prompt(tk, body)
       } else {
         prompt = srv_json_get_str(body, "prompt", "")
       }
@@ -640,6 +967,26 @@ pub fn run_http_server(
       serve_generate_response(
         cfd, m, g, tk, pool, pc, ws, model_id, is_chat, prompt,
         req_max_tok, scfg, req_seed_i64 as u64, stream, use_json, req_num
+      )
+      req_num = req_num + 1
+    } else if str_eq(method, "POST") && str_eq(path, "/v1/messages") {
+      let prompt: str = extract_anthropic_prompt(tk, body)
+      let stream: bool = json_get_bool(body, "stream", false)
+      let req_temp: f32 = json_get_f64(body, "temperature", 0.0) as f32
+      let req_top_p: f32 = json_get_f64(body, "top_p", 0.95) as f32
+      let req_max_tok: i64 = srv_json_get_i64(body, "max_tokens", default_max_tokens)
+      let req_seed_i64: i64 = srv_json_get_i64(body, "seed", default_seed as i64)
+      let scfg = SamplerConfig {
+        temperature: req_temp,
+        top_k: 40,
+        top_p: req_top_p,
+        min_p: 0.05 as f32,
+        repeat_penalty: 1.0 as f32,
+        repeat_window: 64,
+      }
+      serve_anthropic_response(
+        cfd, m, g, tk, pool, pc, ws, model_id, prompt,
+        req_max_tok, scfg, req_seed_i64 as u64, stream, req_num
       )
       req_num = req_num + 1
     } else {

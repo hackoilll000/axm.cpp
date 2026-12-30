@@ -234,6 +234,8 @@ pub fn kv_pool_new(
   state[7] = 0             # prefix_hits
   state[8] = 0             # prefix_misses
   state[9] = 0             # oom_flag
+  state[10] = 0            # disk_prefix_hits
+  state[11] = 0            # disk_prefix_saves
 
   let fp8_lut: [f32] = alloc_f32(256)
   for b in 0..256 {

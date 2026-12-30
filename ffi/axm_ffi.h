@@ -43,6 +43,45 @@ const char *axm_ffi_stdin_line(void);
 int64_t     axm_ffi_write_f32_file(const char *path, const float *data, int64_t count);
 void        axm_ffi_set_threads(int64_t n);
 
+/* Hardware-accelerated GGML quantization, dequant, GEMV & batched GEMM kernels (v0.4.0) */
+void  axm_ffi_dequant_row(const uint8_t *buf, int64_t off, int64_t tid, float *out, int64_t n);
+float axm_ffi_vec_dot_quant_f32(const uint8_t *buf, int64_t off, int64_t tid, const float *x, int64_t x_off, int64_t n);
+void  axm_ffi_matvec_quant(float *out, const uint8_t *w_buf, int64_t w_off, int64_t tid, int64_t rows, int64_t cols, const float *x);
+void  axm_ffi_matmat_quant_batch(float *out_batch, const uint8_t *w_buf, int64_t w_off, int64_t tid, int64_t rows, int64_t cols, const float *x_batch, int64_t n_batch);
+const char *axm_ffi_simd_caps(void);
+
+/* Persistent SSD Prefix KV-Cache (atomic write-rename, mode 0600, model fingerprint validation) */
+uint64_t axm_ffi_model_fingerprint(const uint8_t *buf, int64_t file_size, int64_t data_offset);
+int64_t  axm_ffi_mkdir_p(const char *path);
+int64_t  axm_ffi_kv_block_save(
+    const char *dir,
+    uint64_t hash,
+    uint64_t model_fp,
+    int64_t kv_type,
+    int64_t n_layers,
+    int64_t n_kv_heads,
+    int64_t head_dim,
+    const int64_t *tokens16,
+    const uint8_t *pool_k,
+    const uint8_t *pool_v,
+    int64_t bid,
+    int64_t half_page_bytes
+);
+int64_t  axm_ffi_kv_block_load(
+    const char *dir,
+    uint64_t hash,
+    uint64_t model_fp,
+    int64_t kv_type,
+    int64_t n_layers,
+    int64_t n_kv_heads,
+    int64_t head_dim,
+    const int64_t *expected_tokens16,
+    uint8_t *pool_k,
+    uint8_t *pool_v,
+    int64_t bid,
+    int64_t half_page_bytes
+);
+
 /* Minimal POSIX TCP socket & signal shim for zero-dependency HTTP/SSE server */
 void        axm_ffi_signal_setup(void);
 int64_t     axm_ffi_should_stop(void);

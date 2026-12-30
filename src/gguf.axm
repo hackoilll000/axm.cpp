@@ -44,6 +44,7 @@ pub struct GgufModel {
   key_length: i64,
   value_length: i64,
   rms_norm_eps: f32,
+  has_rms_norm_eps: bool,
   rope_freq_base: f32,
   rope_dim_count: i64,
   attn_softcap: f32,
@@ -55,6 +56,8 @@ pub struct GgufModel {
   tok_eos_id: i64,
   tok_has_bos: bool,
   tok_has_eos: bool,
+  tok_has_add_bos: bool,
+  tok_add_bos: bool,
   tok_chat_template: str,
   tok_tokens_arr_off: i64,
   tok_tokens_count: i64,
@@ -178,6 +181,7 @@ fn gguf_empty(path: str) -> GgufModel {
     key_length: 0,
     value_length: 0,
     rms_norm_eps: 0.00001 as f32,
+    has_rms_norm_eps: false,
     rope_freq_base: 10000.0 as f32,
     rope_dim_count: 0,
     attn_softcap: 0.0 as f32,
@@ -187,6 +191,8 @@ fn gguf_empty(path: str) -> GgufModel {
     tok_eos_id: -1,
     tok_has_bos: false,
     tok_has_eos: false,
+    tok_has_add_bos: false,
+    tok_add_bos: true,
     tok_chat_template: "",
     tok_tokens_arr_off: -1,
     tok_tokens_count: 0,
@@ -236,8 +242,9 @@ fn gguf_apply_arch_kv(m: GgufModel, buf: [u8], key: str, vtype: i64, voff: i64) 
     r.value_length = gguf_read_u64_as_i64(buf, voff, vtype)
   } else if str_eq(sub, "attention.layer_norm_rms_epsilon") {
     r.rms_norm_eps = gguf_read_f32_any(buf, voff, vtype)
+    r.has_rms_norm_eps = true
   } else if str_eq(sub, "attention.layer_norm_epsilon") {
-    if r.rms_norm_eps == (0.00001 as f32) {
+    if !r.has_rms_norm_eps {
       r.rms_norm_eps = gguf_read_f32_any(buf, voff, vtype)
     }
   } else if str_eq(sub, "rope.freq_base") {
@@ -325,6 +332,9 @@ pub fn gguf_load(path: str) -> GgufModel uses fs.read {
     } else if str_eq(key, "tokenizer.ggml.eos_token_id") {
       m.tok_eos_id = gguf_read_u64_as_i64(data, voff, vtype)
       m.tok_has_eos = true
+    } else if str_eq(key, "tokenizer.ggml.add_bos_token") {
+      m.tok_has_add_bos = true
+      m.tok_add_bos = gguf_read_u64_as_i64(data, voff, vtype) != 0
     } else if str_eq(key, "tokenizer.chat_template") && vtype == gguf_type_string() {
       let slen: i64 = read_le64(data, voff) as i64
       m.tok_chat_template = axm_ffi_bytes_to_str(data, voff + 8, slen)
@@ -504,8 +514,20 @@ pub fn gguf_print_info(m: GgufModel) -> void {
   io.print("  merges_count:    {m.tok_merges_count}")
   if m.tok_has_bos { io.print("  bos_token_id:    {m.tok_bos_id}") }
   if m.tok_has_eos { io.print("  eos_token_id:    {m.tok_eos_id}") }
+  if m.tok_has_add_bos {
+    if m.tok_add_bos { io.print("  add_bos_token:   true") }
+    else { io.print("  add_bos_token:   false") }
+  }
   if !str_eq(m.tok_chat_template, "") {
-    io.print("  chat_template:   present")
+    if str_index_of(m.tok_chat_template, "<|im_start|>", 0) >= 0 {
+      io.print("  chat_template:   ChatML")
+    } else if str_index_of(m.tok_chat_template, "<|start_header_id|>", 0) >= 0 {
+      io.print("  chat_template:   Llama-3")
+    } else if str_index_of(m.tok_chat_template, "<start_of_turn>", 0) >= 0 {
+      io.print("  chat_template:   Gemma")
+    } else {
+      io.print("  chat_template:   present")
+    }
   }
 
   # Quantization breakdown across tensors

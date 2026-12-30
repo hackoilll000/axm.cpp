@@ -11,6 +11,8 @@ pub struct PrefixCache {
   mask: i64,
   ht_keys: [u64],
   ht_vals: [i64],
+  disk_dir: str,
+  model_fp: u64,
 }
 
 fn next_pow2(n: i64) -> i64 {
@@ -62,6 +64,23 @@ pub fn prefix_cache_new(total_blocks: i64) -> PrefixCache {
     mask: cap - 1,
     ht_keys: ht_keys,
     ht_vals: ht_vals,
+    disk_dir: "",
+    model_fp: 0,
+  }
+}
+
+/// Enable persistent SSD prefix KV-cache backed by atomic 0600 `.kvb` files.
+pub fn prefix_cache_set_disk(pc: PrefixCache, dir: str, model_fp: u64) -> PrefixCache {
+  if !str_eq(dir, "") {
+    axm_ffi_mkdir_p(dir)
+  }
+  return PrefixCache {
+    cap: pc.cap,
+    mask: pc.mask,
+    ht_keys: pc.ht_keys,
+    ht_vals: pc.ht_vals,
+    disk_dir: dir,
+    model_fp: model_fp,
   }
 }
 
@@ -260,20 +279,49 @@ pub fn prefix_match_and_attach(
   let n_full: i64 = max_match_toks / 16
   let mut parent_h: u64 = 0
   let mut matched_blocks: i64 = 0
+  let has_disk: bool = !str_eq(pc.disk_dir, "") && pc.model_fp != 0
 
   for bi in 0..n_full {
-    let h: u64 = prefix_hash_block(parent_h, prompt_ids, bi * 16)
-    let bid: i64 = prefix_ht_lookup(pc, pool, h, prompt_ids, bi * 16)
-    if bid < 0 {
+    let start_i: i64 = bi * 16
+    let h: u64 = prefix_hash_block(parent_h, prompt_ids, start_i)
+    let bid: i64 = prefix_ht_lookup(pc, pool, h, prompt_ids, start_i)
+    if bid >= 0 {
+      pool.ref_count[bid] = pool.ref_count[bid] + 1
+      kv_lru_touch(pool, bid)
+      block_table[table_base + bi] = bid
+      pool.state[7] = pool.state[7] + 1 # prefix_hits++
+      parent_h = h
+      matched_blocks = matched_blocks + 1
+    } else if has_disk {
+      let dbid: i64 = kv_alloc_block(pool, pc)
+      if dbid < 0 {
+        pool.state[8] = pool.state[8] + 1
+        break
+      }
+      let toks16: [i64] = alloc_i64(16)
+      for k in 0..16 { toks16[k] = prompt_ids[start_i + k] }
+      let rc: i64 = axm_ffi_kv_block_load(
+        pc.disk_dir, h, pc.model_fp, pool.kv_type,
+        pool.n_layers, pool.n_kv_heads, pool.head_dim,
+        toks16, pool.pool_k, pool.pool_v, dbid, pool.half_page_bytes
+      )
+      free_buf(toks16)
+      if rc == 0 {
+        prefix_cache_insert(pc, pool, dbid, h, prompt_ids, start_i)
+        block_table[table_base + bi] = dbid
+        pool.state[7] = pool.state[7] + 1  # prefix_hits++
+        pool.state[10] = pool.state[10] + 1 # disk_prefix_hits++
+        parent_h = h
+        matched_blocks = matched_blocks + 1
+      } else {
+        kv_release_block(pool, dbid)
+        pool.state[8] = pool.state[8] + 1 # prefix_misses++
+        break
+      }
+    } else {
       pool.state[8] = pool.state[8] + 1 # prefix_misses++
       break
     }
-    pool.ref_count[bid] = pool.ref_count[bid] + 1
-    kv_lru_touch(pool, bid)
-    block_table[table_base + bi] = bid
-    pool.state[7] = pool.state[7] + 1 # prefix_hits++
-    parent_h = h
-    matched_blocks = matched_blocks + 1
   }
   return matched_blocks * 16
 }
@@ -289,6 +337,19 @@ pub fn prefix_commit_completed_block(
 ) -> u64 {
   let h: u64 = prefix_hash_block(parent_hash, seq_tokens, start_idx)
   prefix_cache_insert(pc, pool, bid, h, seq_tokens, start_idx)
+  if !str_eq(pc.disk_dir, "") && pc.model_fp != 0 && bid >= 0 {
+    let toks16: [i64] = alloc_i64(16)
+    for k in 0..16 { toks16[k] = seq_tokens[start_idx + k] }
+    let rc: i64 = axm_ffi_kv_block_save(
+      pc.disk_dir, h, pc.model_fp, pool.kv_type,
+      pool.n_layers, pool.n_kv_heads, pool.head_dim,
+      toks16, pool.pool_k, pool.pool_v, bid, pool.half_page_bytes
+    )
+    free_buf(toks16)
+    if rc == 0 {
+      pool.state[11] = pool.state[11] + 1 # disk_prefix_saves++
+    }
+  }
   return h
 }
 
@@ -321,7 +382,11 @@ pub fn kv_print_stats(pool: PagedKvPool) -> void {
   io.print("  active_blocks:           {active_b}")
   io.print("  evictions:               {evicts}")
   io.print("  cow_copies:              {cows}")
+  let disk_hits: i64 = pool.state[10]
+  let disk_saves: i64 = pool.state[11]
   io.print("  prefix_blocks_hit:       {hits}")
   io.print("  prefix_blocks_missed:    {misses}")
+  io.print("  disk_prefix_hits:        {disk_hits}")
+  io.print("  disk_prefix_saves:       {disk_saves}")
   io.print("  prefix_reuse_pct:        {pct_s}%")
 }

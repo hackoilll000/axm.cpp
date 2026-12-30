@@ -1,6 +1,6 @@
 /// AXM.cpp Phase 2 — Continuous Batching Scheduler & Paged Forward Engine (Pure AXM-LANG)
-/// Supports up to 32 concurrent sequences sharing a 16-token Paged KV-Cache with
-/// automatic XXH64 prefix caching, CoW, f16/q8_0/fp8 KV, and Tiled FlashAttention.
+/// Supports up to 64 concurrent sequences sharing a 16-token Paged KV-Cache with
+/// automatic XXH64 prefix caching (RAM + optional SSD), CoW, f16/q8_0/fp8 KV, and Tiled FlashAttention.
 /// License: Apache-2.0
 
 import "src/ffi.axm"
@@ -35,6 +35,12 @@ fn add_bias_batch_slot(out_batch: [f32], out_base: i64, g: GgufModel, tidx: i64,
   if gtype == 1 {
     for i in 0..n {
       out_batch[out_base + i] = out_batch[out_base + i] + read_f16_le(g.data, off + i * 2)
+    }
+    return
+  }
+  if gtype == 30 {
+    for i in 0..n {
+      out_batch[out_base + i] = out_batch[out_base + i] + read_bf16_le(g.data, off + i * 2)
     }
     return
   }
@@ -74,6 +80,13 @@ fn rmsnorm_slice_quant(
   if w_tid == 1 {
     for i in 0..n {
       let w: f64 = (read_f16_le(w_buf, w_off + i * 2) + weight_offset) as f64
+      out_buf[out_off + i] = ((x_buf[x_off + i] as f64) * inv_rms * w) as f32
+    }
+    return
+  }
+  if w_tid == 30 {
+    for i in 0..n {
+      let w: f64 = (read_bf16_le(w_buf, w_off + i * 2) + weight_offset) as f64
       out_buf[out_off + i] = ((x_buf[x_off + i] as f64) * inv_rms * w) as f32
     }
     return
@@ -486,7 +499,7 @@ pub fn run_paged_single(
   return 0
 }
 
-/// Slot-based Continuous Batching Scheduler for up to 32 concurrent agents.
+/// Slot-based Continuous Batching Scheduler for up to 64 concurrent agents.
 /// Prefills shared system prefix ONCE into the prefix cache, then steps all active
 /// agents in batched matmuls with dynamic slot recycling and page ref_count release.
 pub fn run_continuous_batch(
@@ -512,7 +525,7 @@ pub fn run_continuous_batch(
   }
   let mut n_slots: i64 = max_agents
   if n_slots < 1 { n_slots = 1 }
-  if n_slots > 32 { n_slots = 32 }
+  if n_slots > 64 { n_slots = 64 }
   if n_slots > n_total { n_slots = n_total }
 
   let ws: BatchWorkspace = batch_ws_new(m, n_slots)

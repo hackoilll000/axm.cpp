@@ -108,6 +108,13 @@ pub fn rmsnorm_quant(out: [f32], x: [f32], w_buf: [u8], w_off: i64, w_tid: i64, 
     }
     return
   }
+  if w_tid == 30 {
+    for i in 0..n {
+      let w: f64 = (read_bf16_le(w_buf, w_off + i * 2) + weight_offset) as f64
+      out[i] = ((x[i] as f64) * inv_rms * w) as f32
+    }
+    return
+  }
   for i in 0..n {
     out[i] = ((x[i] as f64) * inv_rms) as f32
   }
@@ -127,15 +134,33 @@ pub fn rmsnorm_head_inplace(x: [f32], head_off: i64, w_buf: [u8], w_off: i64, w_
     ss = ss + v * v
   }
   let inv_rms: f64 = 1.0 / sqrt(ss / (head_dim as f64) + (eps as f64))
-  for i in 0..head_dim {
-    let mut w: f32 = 1.0
-    if w_tid == 0 {
-      w = read_f32_le(w_buf, w_off + i * 4)
-    } else if w_tid == 1 {
-      w = read_f16_le(w_buf, w_off + i * 2)
+  if w_tid == 0 {
+    for i in 0..head_dim {
+      let w: f32 = read_f32_le(w_buf, w_off + i * 4)
+      x[head_off + i] = ((x[head_off + i] as f64) * inv_rms * ((w + weight_offset) as f64)) as f32
     }
-    x[head_off + i] = ((x[head_off + i] as f64) * inv_rms * ((w + weight_offset) as f64)) as f32
+    return
   }
+  if w_tid == 1 {
+    for i in 0..head_dim {
+      let w: f32 = read_f16_le(w_buf, w_off + i * 2)
+      x[head_off + i] = ((x[head_off + i] as f64) * inv_rms * ((w + weight_offset) as f64)) as f32
+    }
+    return
+  }
+  if w_tid == 30 {
+    for i in 0..head_dim {
+      let w: f32 = read_bf16_le(w_buf, w_off + i * 2)
+      x[head_off + i] = ((x[head_off + i] as f64) * inv_rms * ((w + weight_offset) as f64)) as f32
+    }
+    return
+  }
+  let tmp: [f32] = alloc_f32(head_dim)
+  dequant_row(w_buf, w_off, w_tid, tmp, head_dim)
+  for i in 0..head_dim {
+    x[head_off + i] = ((x[head_off + i] as f64) * inv_rms * ((tmp[i] + weight_offset) as f64)) as f32
+  }
+  free_buf(tmp)
 }
 
 /// Rotary Position Embedding (RoPE).
