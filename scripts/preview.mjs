@@ -56,7 +56,7 @@ function renderIndex() {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AXM.cpp v0.5.0 — 396 KB Local LLM Inference Engine</title>
+  <title>AXM.cpp v0.5.1 — 396 KB Local LLM Inference Engine</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
@@ -154,7 +154,7 @@ function renderIndex() {
         </div>
         <div class="stat">
           <div class="stat-label">C11 FFI + SIMD + C-ABI</div>
-          <div class="stat-value">3,405 lines</div>
+          <div class="stat-value">3,410 lines</div>
         </div>
         <div class="stat">
           <div class="stat-label">WGSL Shaders</div>
@@ -215,7 +215,7 @@ const server = http.createServer((req, res) => {
 
   if (urlPath === "/health") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ status: "ok", app: "axmcpp", version: "0.5.0" }));
+    res.end(JSON.stringify({ status: "ok", app: "axmcpp", version: "0.5.1" }));
     return;
   }
 

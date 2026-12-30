@@ -64,7 +64,7 @@ for _ in range(60):
         with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
             h = json.loads(r.read())
             assert h["status"] == "ok", h
-            assert h["version"] == "0.5.0", h
+            assert h["version"] == "0.5.1", h
             assert isinstance(h.get("threads"), int) and h["threads"] >= 1, h
             print("  HEALTH:", h)
             break
@@ -251,4 +251,35 @@ print("  PASS: fp8 KV cache cleanly isolated from q8_0 blocks in shared --kv-cac
 PY
 kill -TERM "$SRV_PID"; wait "$SRV_PID" 2>/dev/null || true; SRV_PID=""
 
-echo "ALL v0.5.0 CHECKS PASSED!"
+echo "=== [7/7] Threadpool lost-wakeup 50-iteration sleep/wake stress test (2 & 4 threads) ==="
+for THR in 2 4; do
+  PORT_STRESS=$((18160 + THR))
+  $BIN serve -m tests/tiny_llama.gguf --host 127.0.0.1 --port "$PORT_STRESS" --threads "$THR" --max-tokens 6 >"$TMP_DIR/stress_${THR}.log" 2>&1 &
+  SRV_PID=$!
+  wait_health "$PORT_STRESS"
+  python3 - "$PORT_STRESS" "$THR" <<'PY'
+import json, sys, time, urllib.request
+port = int(sys.argv[1])
+thr = int(sys.argv[2])
+base = f"http://127.0.0.1:{port}"
+with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
+    h = json.loads(r.read())
+    assert h["threads"] == thr, f"Expected threads={thr}, got {h}"
+for i in range(50):
+    time.sleep(0.004)  # Exceed AXM_SPIN_ITERS so workers enter pthread_cond_wait between every request
+    payload = {
+        "model": "m",
+        "messages": [{"role": "user", "content": f"Stress iter {i}"}],
+        "max_tokens": 4,
+        "temperature": 0,
+    }
+    req = urllib.request.Request(f"{base}/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        d = json.loads(resp.read())
+        assert "choices" in d and len(d["choices"]) == 1, d
+print(f"  PASS: 50/50 sleep/wake iterations completed on {thr} threads with 0 deadlocks / 0 timeouts")
+PY
+  kill -TERM "$SRV_PID"; wait "$SRV_PID" 2>/dev/null || true; SRV_PID=""
+done
+
+echo "ALL v0.5.1 CHECKS PASSED!"

@@ -2,6 +2,15 @@
 
 All notable changes to **AXM.cpp** are documented in this file. The project adheres to Semantic Versioning.
 
+## [0.5.1] — Threadpool Lost-Wakeup Deadlock Fix & Sleep/Wake Stress Gate
+
+### Fixed
+- **Threadpool Lost-Wakeup Deadlock (`ffi/axm_ffi.c`)**: Replaced the boolean `sleeping` flag with `atomic_int sleeping_count`, upgraded `sleeping_count`/`epoch`/`stop` ordering in `axm_worker_main` and `axm_pool_dispatch` to `memory_order_seq_cst` to eliminate x86_64/ARM64 StoreLoad reordering, and passed `cur_epoch` into `axm_worker_arg_t.init_epoch` in `axm_pool_ensure` so dynamically added workers never re-execute a stale epoch.
+
+### Added
+- **50-Iteration Sleep/Wake Stress Test (`tests/test_v050.sh`)**: Exercises 50 back-to-back dispatches with inter-request sleeps exceeding `AXM_SPIN_ITERS` across both `2` and `4` threads (`0` deadlocks, `0` timeouts).
+- **Version Alignment (`v0.5.1`)**: Updated CLI/server `/health`, `axm.toml`, `package.json`, `README.md`, and preview UI; stripped binary remains `404,504 B` (`396 KB`, zero `libgomp`, zero `-Wall -Wextra -Werror` warnings).
+
 ## [0.5.0] — Production Finalization: Zero KV Leak, Strict HTTP 400, VNNI/AVX2 Int8 Turbo & Lock-Free Pool
 
 ### Fixed

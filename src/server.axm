@@ -1,4 +1,4 @@
-/// AXM.cpp v0.5.0 — Zero-Dependency OpenAI & Anthropic Compatible HTTP/SSE Server (Pure AXM-LANG)
+/// AXM.cpp v0.5.1 — Zero-Dependency OpenAI & Anthropic Compatible HTTP/SSE Server (Pure AXM-LANG)
 /// Endpoints:
 ///   GET  /health
 ///   GET  /v1/models
@@ -1069,7 +1069,7 @@ pub fn run_http_server(
 
   let simd_boot: str = axm_ffi_simd_caps()
   let thr_boot: i64 = axm_ffi_thread_count()
-  io.print("AXM.cpp v0.5.0 server listening on http://{host}:{port} (model={model_id}, simd={simd_boot}, threads={thr_boot}, agents_max={agents_max}, prefix_cache=true, speculative={has_draft})")
+  io.print("AXM.cpp v0.5.1 server listening on http://{host}:{port} (model={model_id}, simd={simd_boot}, threads={thr_boot}, agents_max={agents_max}, prefix_cache=true, speculative={has_draft})")
   axm_ffi_stdout_flush()
 
   let ws: BatchWorkspace = batch_ws_new(m, 1)
@@ -1104,7 +1104,7 @@ pub fn run_http_server(
       let simd_s: str = axm_ffi_simd_caps()
       let hsb: StrBuf = strbuf_with_capacity(384)
       let thr_cnt: i64 = axm_ffi_thread_count()
-      strbuf_push(hsb, "{\"status\":\"ok\",\"version\":\"0.5.0\",\"model\":\"")
+      strbuf_push(hsb, "{\"status\":\"ok\",\"version\":\"0.5.1\",\"model\":\"")
       strbuf_push(hsb, esc_model)
       strbuf_push(hsb, "\",\"chat_template_family\":\"")
       strbuf_push(hsb, cf_name)

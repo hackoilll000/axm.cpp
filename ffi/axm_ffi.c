@@ -1,5 +1,5 @@
 /*
- * AXM.cpp v0.5.0 C11 FFI Shim (Apache-2.0)
+ * AXM.cpp v0.5.1 C11 FFI Shim (Apache-2.0)
  * - Minimal OS mmap, libm transcendentals, IEEE-754 bit casts, streaming stdio, TCP
  * - Runtime CPUID dispatch: AVX-512 VNNI (_mm512_dpbusd_epi32), AVX2+FMA+F16C,
  *   ARM64 NEON+DotProd+I8MM, and exact C11 scalar fallback
@@ -344,7 +344,7 @@ typedef struct {
     _Alignas(64) _Atomic uint64_t epoch;
     _Alignas(64) _Atomic int      remaining;
     _Alignas(64) _Atomic int      stop;
-    _Alignas(64) _Atomic int      sleeping;
+    _Alignas(64) atomic_int       sleeping_count;
     _Alignas(64) axm_task_fn      fn;
     void                         *ctx;
     int                           n_threads;
@@ -356,21 +356,22 @@ typedef struct {
 } axm_pool_t;
 
 static axm_pool_t g_pool = {
-    .epoch      = 0,
-    .remaining  = 0,
-    .stop       = 0,
-    .sleeping   = 0,
-    .fn         = NULL,
-    .ctx        = NULL,
-    .n_threads  = 0,
-    .n_workers  = 0,
-    .atexit_reg = 0,
-    .mu         = PTHREAD_MUTEX_INITIALIZER,
-    .cv         = PTHREAD_COND_INITIALIZER,
+    .epoch          = 0,
+    .remaining      = 0,
+    .stop           = 0,
+    .sleeping_count = 0,
+    .fn             = NULL,
+    .ctx            = NULL,
+    .n_threads      = 0,
+    .n_workers      = 0,
+    .atexit_reg     = 0,
+    .mu             = PTHREAD_MUTEX_INITIALIZER,
+    .cv             = PTHREAD_COND_INITIALIZER,
 };
 
 typedef struct {
-    int id;
+    int      id;
+    uint64_t init_epoch;
 } axm_worker_arg_t;
 
 static axm_worker_arg_t g_worker_args[AXM_MAX_THREADS];
@@ -386,8 +387,9 @@ static inline void axm_cpu_relax(void) {
 }
 
 static void *axm_worker_main(void *arg) {
-    int tid = ((axm_worker_arg_t *)arg)->id;
-    uint64_t seen = 0;
+    axm_worker_arg_t *wa = (axm_worker_arg_t *)arg;
+    int tid = wa->id;
+    uint64_t seen = wa->init_epoch;
 
     for (;;) {
         uint64_t cur = atomic_load_explicit(&g_pool.epoch, memory_order_acquire);
@@ -401,13 +403,14 @@ static void *axm_worker_main(void *arg) {
             }
             if (cur == seen && !atomic_load_explicit(&g_pool.stop, memory_order_acquire)) {
                 pthread_mutex_lock(&g_pool.mu);
-                atomic_store_explicit(&g_pool.sleeping, 1, memory_order_release);
-                while (atomic_load_explicit(&g_pool.epoch, memory_order_acquire) == seen &&
-                       !atomic_load_explicit(&g_pool.stop, memory_order_acquire)) {
+                atomic_fetch_add_explicit(&g_pool.sleeping_count, 1, memory_order_seq_cst);
+                while (atomic_load_explicit(&g_pool.epoch, memory_order_seq_cst) == seen &&
+                       !atomic_load_explicit(&g_pool.stop, memory_order_seq_cst)) {
                     pthread_cond_wait(&g_pool.cv, &g_pool.mu);
                 }
+                atomic_fetch_sub_explicit(&g_pool.sleeping_count, 1, memory_order_seq_cst);
                 pthread_mutex_unlock(&g_pool.mu);
-                cur = atomic_load_explicit(&g_pool.epoch, memory_order_acquire);
+                cur = atomic_load_explicit(&g_pool.epoch, memory_order_seq_cst);
             }
         }
         if (atomic_load_explicit(&g_pool.stop, memory_order_acquire)) break;
@@ -426,8 +429,8 @@ static void *axm_worker_main(void *arg) {
 static void axm_pool_shutdown(void) {
     if (g_pool.n_workers <= 0) return;
     pthread_mutex_lock(&g_pool.mu);
-    atomic_store_explicit(&g_pool.stop, 1, memory_order_release);
-    atomic_fetch_add_explicit(&g_pool.epoch, 1, memory_order_release);
+    atomic_store_explicit(&g_pool.stop, 1, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&g_pool.epoch, 1, memory_order_seq_cst);
     pthread_cond_broadcast(&g_pool.cv);
     pthread_mutex_unlock(&g_pool.mu);
     for (int i = 1; i <= g_pool.n_workers; i++) {
@@ -435,7 +438,8 @@ static void axm_pool_shutdown(void) {
     }
     g_pool.n_workers = 0;
     g_pool.n_threads = 1;
-    atomic_store_explicit(&g_pool.stop, 0, memory_order_release);
+    atomic_store_explicit(&g_pool.sleeping_count, 0, memory_order_seq_cst);
+    atomic_store_explicit(&g_pool.stop, 0, memory_order_seq_cst);
 }
 
 static void axm_pool_ensure(int requested) {
@@ -451,9 +455,11 @@ static void axm_pool_ensure(int requested) {
             atexit(axm_pool_shutdown);
             g_pool.atexit_reg = 1;
         }
-        atomic_store_explicit(&g_pool.stop, 0, memory_order_release);
+        atomic_store_explicit(&g_pool.stop, 0, memory_order_seq_cst);
+        uint64_t cur_epoch = atomic_load_explicit(&g_pool.epoch, memory_order_seq_cst);
         for (int i = g_pool.n_workers + 1; i <= need_workers; i++) {
             g_worker_args[i].id = i;
+            g_worker_args[i].init_epoch = cur_epoch;
             if (pthread_create(&g_pool.threads[i], NULL, axm_worker_main, &g_worker_args[i]) != 0) {
                 requested = i;
                 break;
@@ -493,11 +499,10 @@ static void axm_pool_dispatch(axm_task_fn fn, void *ctx, int64_t total_work) {
     g_pool.fn = fn;
     g_pool.ctx = ctx;
     atomic_store_explicit(&g_pool.remaining, g_pool.n_workers, memory_order_release);
-    atomic_fetch_add_explicit(&g_pool.epoch, 1, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&g_pool.epoch, 1, memory_order_seq_cst);
 
-    if (atomic_load_explicit(&g_pool.sleeping, memory_order_acquire)) {
+    if (atomic_load_explicit(&g_pool.sleeping_count, memory_order_seq_cst) > 0) {
         pthread_mutex_lock(&g_pool.mu);
-        atomic_store_explicit(&g_pool.sleeping, 0, memory_order_release);
         pthread_cond_broadcast(&g_pool.cv);
         pthread_mutex_unlock(&g_pool.mu);
     }

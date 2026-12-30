@@ -1,4 +1,4 @@
-/// AXM.cpp v0.5.0 — Shared C11 FFI declarations (OS/libm/SIMD/Threadpool/SSD-KV glue)
+/// AXM.cpp v0.5.1 — Shared C11 FFI declarations (OS/libm/SIMD/Threadpool/SSD-KV glue)
 /// License: Apache-2.0
 
 extern "C" fn axm_ffi_mmap_ro(path: str) -> [u8];

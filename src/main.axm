@@ -1,4 +1,4 @@
-/// AXM.cpp v0.5.0 — Standalone Local LLM Inference Engine CLI
+/// AXM.cpp v0.5.1 — Standalone Local LLM Inference Engine CLI
 /// Commands:
 ///   axmcpp info  -m <model.gguf>
 ///   axmcpp run   -m <model.gguf> -p "<prompt>" [options]
@@ -28,7 +28,7 @@ import "src/gpu_wgpu.axm"
 fn print_usage() -> void {
   let simd_s: str = axm_ffi_simd_caps()
   let thr_n: i64 = axm_ffi_detect_threads()
-  io.print("AXM.cpp 0.5.0 — Standalone Local LLM Inference Engine (Apache-2.0, SIMD: {simd_s}, auto-threads: {thr_n})")
+  io.print("AXM.cpp 0.5.1 — Standalone Local LLM Inference Engine (Apache-2.0, SIMD: {simd_s}, auto-threads: {thr_n})")
   io.print("Usage:")
   io.print("  axmcpp info  -m <model.gguf>")
   io.print("  axmcpp run   -m <model.gguf> -p \"<prompt>\" [--chat] [--system \"<sys>\"] [--max-tokens N]")

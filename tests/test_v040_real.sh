@@ -381,7 +381,7 @@ for _ in range(50):
         with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
             h = json.loads(r.read())
             assert h["status"] == "ok"
-            assert h["version"] == "0.5.0"
+            assert h["version"] == "0.5.1"
             assert h["agents_max"] == 64
             assert h["kv_cache_dir_enabled"] is True
             print("  PASS GET /health:", h)
