@@ -2,6 +2,24 @@
 
 All notable changes to **AXM.cpp** are documented in this file. The project adheres to Semantic Versioning.
 
+## [0.5.0] — Production Finalization: Zero KV Leak, Strict HTTP 400, VNNI/AVX2 Int8 Turbo & Lock-Free Pool
+
+### Fixed
+- **Cross-Request KV / Prefix-Cache Leak in `serve` Mode (`ffi/axm_ffi.c`, `src/prefix_cache.axm`, `src/scheduler.axm`, `src/server.axm`)**: Fixed inverted `axm_ffi_kv_block_load` return convention (`0` hit, `-1` miss/error), scoped hash chains and `.kvb` filenames to `(model_fp, kv_type)` (`%016llx_t%u_%016llx.kvb`), zeroed KV pages on allocation/eviction/disk-miss, and reset `BatchWorkspace` on entry/exit/error in both OpenAI and Anthropic handlers.
+- **Strict HTTP JSON Request Validation (`src/server.axm`)**: Added `json_validate_request()` returning HTTP `400 Bad Request` JSON error payloads for malformed JSON, missing/non-array/empty `messages`, and invalid message elements across `/v1/chat/completions`, `/v1/messages`, and `/v1/completions`.
+- **Standalone Zero-Arg `axmcpp test-dequant` (`src/main.axm`, `src/gguf.axm`, `ffi/axm_ffi.c`)**: Added `axm_ffi_test_dequant_all()` testing all 12 quant types (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16`) for dequant exactness and fused int8 SIMD dot-product parity; `-m <model.gguf>` now defaults to the first quantized tensor when `--tensor` is omitted.
+- **Optimal Auto-Thread Detection (`ffi/axm_ffi.c`, `src/main.axm`)**: `--threads 0` now resolves via Linux cgroup v2/v1, `sched_getaffinity`, `sysconf`, macOS `sysctlbyname`, or Windows `GetActiveProcessorCount`.
+
+### Added
+- **Runtime CPUID Int8 SIMD Dispatch (`ffi/axm_ffi.c`)**: Portable AVX-512 VNNI (`_mm512_dpbusd_epi32` / `_mm256_dpbusd_epi32`), AVX2+FMA+F16C, ARM64 NEON+DotProd, and scalar fallback across all 10 integer-quantized types plus F32/F16/BF16, pre-allocated 64-byte aligned activation scratch buffers, and 4-row unrolled GEMV / 4x4 batched GEMM.
+- **Persistent Lock-Free C11 Threadpool (`ffi/axm_ffi.c`, `scripts/build.sh`)**: Replaced OpenMP (`-fopenmp` / `libgomp`) with a persistent spin-wait `pthread` + `stdatomic.h` threadpool.
+- **Layer Fusion & Cached RoPE (`src/model.axm`, `src/scheduler.axm`, `src/quant.axm`, `src/sampler.axm`)**: Fused Q/K/V and Gate/Up activation-quant reuse, precomputed RoPE `cos`/`sin` tables, fast SwiGLU, and direct `axm_ffi_argmax_f32` greedy sampling.
+- **v0.5.0 Regression Suite (`tests/test_v050.sh`)**: Covers `< 400 KB` & zero-`libgomp` gates, standalone 12-quant `test-dequant`, Bug #1 cross-request KV isolation (`q8_0` & `fp8`) + restart reload, Bug #2 HTTP `400` validation, OpenAI/Anthropic SSE, and auto-thread detection.
+
+### Changed
+- Stripped release binary (`build/axmcpp`, Linux x86_64) is `404,504 B` (`396 KB`, zero `libgomp`, zero compiler warnings under `-Wall -Wextra -Werror -DNDEBUG`).
+- Updated `GET /health` to report `version: "0.5.0"` and detected `threads`.
+
 ## [0.4.0] — Real-World HF Compatibility, SIMD Turbo, Anthropic API & SSD Prefix Cache
 
 ### Added

@@ -472,6 +472,10 @@ pub fn gguf_tensor_ne1(m: GgufModel, idx: i64) -> i64 {
   return vec_i64_get(m.t_ne1, idx)
 }
 
+pub fn gguf_tensor_name(m: GgufModel, idx: i64) -> str {
+  return vec_str_get(m.t_names, idx)
+}
+
 pub fn gguf_print_info(m: GgufModel) -> void {
   let eps_s: str = axm_ffi_f64_to_sci(m.rms_norm_eps as f64)
   let rope_s: str = axm_ffi_f64_to_str(m.rope_freq_base as f64)

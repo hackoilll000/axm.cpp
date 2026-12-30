@@ -1,16 +1,16 @@
 <div align="center">
 
-<img src="assets/axmcpp-banner.svg" alt="AXM.cpp — 351 KB All-Device Local AI Inference Engine in Pure AXM-LANG" width="100%" />
+<img src="assets/axmcpp-banner.svg" alt="AXM.cpp — 396 KB All-Device Local AI Inference Engine in Pure AXM-LANG" width="100%" />
 
 <p>
-  <a href="https://github.com/hackoilll000/axm.cpp/releases"><img src="https://img.shields.io/badge/version-v0.4.0-38BDF8?style=flat-square" alt="Version v0.4.0" /></a>
+  <a href="https://github.com/hackoilll000/axm.cpp/releases"><img src="https://img.shields.io/badge/version-v0.5.0-38BDF8?style=flat-square" alt="Version v0.5.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-34D399?style=flat-square" alt="License Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/stripped%20binary-351%20KB-34D399?style=flat-square" alt="Stripped Binary 351 KB" />
+  <img src="https://img.shields.io/badge/stripped%20binary-396%20KB-34D399?style=flat-square" alt="Stripped Binary 396 KB" />
   <a href="https://github.com/hackoilll000/AXM-LANG"><img src="https://img.shields.io/badge/built%20with-AXM--LANG%200.3.0--beta-38BDF8?style=flat-square" alt="Built with AXM-LANG 0.3.0-beta" /></a>
   <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/hackoilll000/axm.cpp/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
 </p>
 
-<p><strong>A standalone, zero-dependency local LLM inference engine in Pure AXM-LANG — zero-copy GGUF v2/v3 loading, real HuggingFace GPT-2 byte-level BPE, 13 GGML quant types with AVX-512F/AVX2/NEON SIMD matmul, 64-agent paged RAM/SSD prefix KV-caching, speculative decoding, structured JSON grammar masking, and OpenAI + Anthropic HTTP/SSE APIs in a 351 KB stripped binary.</strong></p>
+<p><strong>A standalone, zero-dependency local LLM inference engine in Pure AXM-LANG — zero-copy GGUF v2/v3 loading, real HuggingFace GPT-2 byte-level BPE, 13 GGML quant types with runtime AVX-512 VNNI / AVX2 / NEON int8 SIMD kernels and lock-free C11 threadpool, 64-agent paged RAM/SSD prefix KV-caching, speculative decoding, structured JSON grammar masking, and OpenAI + Anthropic HTTP/SSE APIs in a 396 KB stripped binary.</strong></p>
 
 <p>Created by <strong>Ayush Mondal</strong> · YouTube: <strong>TRB FireOps</strong> · Standalone open-source project under Apache-2.0.</p>
 
@@ -22,12 +22,12 @@
 
 Honest feature comparison based on verified properties of each engine:
 
-| Capability | **AXM.cpp** (`v0.4.0`) | **blood.cpp** | **llama.cpp** |
+| Capability | **AXM.cpp** (`v0.5.0`) | **blood.cpp** | **llama.cpp** |
 | :--- | :--- | :--- | :--- |
-| **Stripped Binary Size** | **351 KB** (`359,352 B`, zero GPU deps) | ~491 KB | ~22 MB (typical full build) |
+| **Stripped Binary Size** | **396 KB** (`404,504 B`, zero GPU/`libgomp` deps) | ~491 KB | ~22 MB (typical full build) |
 | **Platforms** | Linux x86_64 (verified); Android ARM64, Windows x86_64, macOS ARM64 (`axmc` emit ready) | macOS Apple Silicon only | Linux, macOS, Windows, Android, iOS, Web |
 | **GGML Quant Kernels** | 13 types: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` | Subset | Broad |
-| **CPU SIMD Kernels** | AVX-512F / AVX2 / FMA / F16C + ARM NEON / DOTPROD + OpenMP + 4-way batched GEMM | Apple Silicon | AVX-512 / AVX2 / NEON / AMX |
+| **CPU SIMD Kernels** | Runtime CPUID: AVX-512 VNNI / AVX2+FMA+F16C / ARM64 NEON+DotProd int8 kernels + lock-free `pthread` pool + fused QKV/GateUp | Apple Silicon | AVX-512 / AVX2 / NEON / AMX |
 | **Model Architectures** | Llama 2/3.x / SmolLM2, Qwen 2.5/3, Gemma 2/3/4, Phi-3, StarCoder2, OLMo2, Falcon | Llama-3.2 1B / 3B | Broad / nearly all GGUF architectures |
 | **Multi-Agent Prefix KV-Cache** | Yes (16-token paged, up to **64 agents**, chained `XXH64`, CoW, LRU + persistent `0600` SSD `.kvb`) | No | Prompt cache / slots |
 | **KV Quantization** | `F16` / `Q8_0` / `FP8` (`E4M3`) | No | `F32` / `F16` / `Q8_0` / `Q4_0` / etc. |
@@ -59,7 +59,7 @@ Requires the `AXM-LANG 0.3.0-beta` compiler (`axmc`), `gcc`, and `python3` (for 
 
 ```bash
 git clone --depth 1 https://github.com/hackoilll000/AXM-LANG.git /tmp/AXM-LANG
-bash scripts/build.sh       # Builds stripped build/axmcpp (351 KB)
+bash scripts/build.sh       # Builds stripped build/axmcpp (396 KB, zero libgomp)
 bash scripts/build_all.sh   # Also builds build/libaxmcpp.{so,a} + axmc cross-target probes
 ```
 
@@ -167,10 +167,10 @@ cc -O2 app.c -Iinclude -Lbuild -Wl,-rpath,$PWD/build -laxmcpp -o app
 
 | Metric | Live-Verified Value |
 | :--- | :--- |
-| Stripped CLI Binary (`build/axmcpp`, Linux x86_64) | **`359,352 B` (`351 KB`)** — zero GPU link dependencies |
-| Detected Host SIMD Caps | **`AVX-512F+AVX2+FMA+F16C`** (plus ARM NEON/DOTPROD paths) |
-| Pure AXM-LANG Source (`src/*.axm`) | **`7,919 lines`** (`77.0%` of non-shader code) |
-| Isolated C11 FFI + SIMD + C-ABI (`ffi/*.c`, `ffi/*.h`, `include/axmcpp.h`) | **`2,363 lines`** (`23.0%` of non-shader code) |
+| Stripped CLI Binary (`build/axmcpp`, Linux x86_64) | **`404,504 B` (`396 KB`)** — zero GPU/`libgomp` link dependencies |
+| Detected Host SIMD Caps | **`AVX-512-VNNI+AVX2+FMA+F16C`** (runtime CPUID dispatch + ARM NEON/DotProd) |
+| Pure AXM-LANG Source (`src/*.axm`) | **`8,346 lines`** (`71.0%` of non-shader code) |
+| Isolated C11 FFI + SIMD + C-ABI (`ffi/*.c`, `ffi/*.h`, `include/axmcpp.h`) | **`3,405 lines`** (`29.0%` of non-shader code) |
 | WGSL Compute Shaders (`shaders/*.wgsl`) | **`453 lines`** (5 shaders, 128-thread workgroups) |
 | Real HuggingFace GGUF Smoke Gate | `SmolLM2-135M-Instruct-Q4_K_M.gguf` (`272` tensors, `0` UNKNOWN, clean English chat output) |
 | Compiler | `axmc 0.3.0-beta` (`hackoilll000/AXM-LANG`) |
@@ -183,9 +183,10 @@ bash tests/run_tests.sh       # Phase 1: GGUF v3, 7 quant kernels, BPE/SPM, Llam
 bash tests/test_phase2.sh     # Phase 2: FlashAttention, CoW/LRU zero leaks, 16-agent prefix parity, Q8_0/FP8 KV
 bash tests/test_phase3.sh     # Phase 3: Speculative decoding, --json validity, live OpenAI HTTP/SSE, WebGPU fallback, C-ABI
 bash tests/test_v040_real.sh  # v0.4.0: GPT-2 byte-level BPE, Q5_0/Q5_1/Q2_K/Q3_K/Q5_K/BF16, real HF Q4_K_M, Anthropic /v1/messages, SSD .kvb reload, 64 agents
+bash tests/test_v050.sh       # v0.5.0: <400 KB & zero-libgomp gate, standalone 12-quant test-dequant, KV leak/isolation regression, HTTP 400 validation, auto-threads
 ```
 
-All four verification suites pass cleanly with zero C compiler warnings (`-Wall -Wextra -Werror`). `SPEC_STATS:` prints to `stderr` so piped `stdout` token streams remain clean.
+All five verification suites pass cleanly with zero C compiler warnings (`-Wall -Wextra -Werror -DNDEBUG`). `SPEC_STATS:` prints to `stderr` so piped `stdout` token streams remain clean.
 
 ### Reproducible Benchmarks
 

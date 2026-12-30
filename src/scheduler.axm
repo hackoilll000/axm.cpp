@@ -204,6 +204,18 @@ pub fn batch_ws_free(ws: BatchWorkspace) -> void {
   free_buf(ws.idxs)
 }
 
+/// Zero mutable scratch buffers between independent HTTP/batch requests.
+pub fn batch_ws_reset(ws: BatchWorkspace) -> void {
+  axm_ffi_zero_f32(ws.logits, ws.max_batch * ws.vocab_size)
+  axm_ffi_zero_f32(ws.x, ws.max_batch * ws.dim)
+  axm_ffi_zero_f32(ws.xb, ws.max_batch * ws.dim)
+  axm_ffi_zero_f32(ws.xb2, ws.max_batch * ws.dim)
+  axm_ffi_zero_f32(ws.q, ws.max_batch * ws.q_dim)
+  axm_ffi_zero_f32(ws.k, ws.max_batch * ws.kv_dim)
+  axm_ffi_zero_f32(ws.v, ws.max_batch * ws.kv_dim)
+  axm_ffi_zero_f32(ws.probs, ws.vocab_size)
+}
+
 /// Forward one step for `n_act` active sequences simultaneously using Paged KV + Tiled FlashAttention.
 /// Weight rows are loaded once and reused across all `n_act` sequences.
 pub fn batch_forward_step(
@@ -258,9 +270,21 @@ pub fn batch_forward_step(
       rmsnorm_slice_quant(ws.xb, a * dim, ws.x, a * dim, g.data, an_off, an_tid, dim, m.rms_eps, m.norm_offset)
     }
 
-    matmat_tensor_batch(ws.q, g, vec_i64_get(m.l_wq, l), ws.xb, n_act)
-    matmat_tensor_batch(ws.k, g, vec_i64_get(m.l_wk, l), ws.xb, n_act)
-    matmat_tensor_batch(ws.v, g, vec_i64_get(m.l_wv, l), ws.xb, n_act)
+    if n_act == 1 {
+      let wq_i: i64 = vec_i64_get(m.l_wq, l)
+      let wk_i: i64 = vec_i64_get(m.l_wk, l)
+      let wv_i: i64 = vec_i64_get(m.l_wv, l)
+      matvec_qkv_fused(
+        ws.q, g.data, gguf_tensor_abs_offset(g, wq_i), gguf_tensor_type(g, wq_i), gguf_tensor_ne1(g, wq_i),
+        ws.k, g.data, gguf_tensor_abs_offset(g, wk_i), gguf_tensor_type(g, wk_i), gguf_tensor_ne1(g, wk_i),
+        ws.v, g.data, gguf_tensor_abs_offset(g, wv_i), gguf_tensor_type(g, wv_i), gguf_tensor_ne1(g, wv_i),
+        dim, ws.xb
+      )
+    } else {
+      matmat_tensor_batch(ws.q, g, vec_i64_get(m.l_wq, l), ws.xb, n_act)
+      matmat_tensor_batch(ws.k, g, vec_i64_get(m.l_wk, l), ws.xb, n_act)
+      matmat_tensor_batch(ws.v, g, vec_i64_get(m.l_wv, l), ws.xb, n_act)
+    }
 
     let bq_idx: i64 = vec_i64_get(m.l_bq, l)
     let bk_idx: i64 = vec_i64_get(m.l_bk, l)
@@ -289,8 +313,51 @@ pub fn batch_forward_step(
       }
 
       let pos: i64 = positions[a]
-      rope_apply_offset(ws.q, a * m.q_dim, m.n_heads, m.head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
-      rope_apply_offset(ws.k, a * m.kv_dim, m.n_kv_heads, m.head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
+      if pos < m.ctx_size {
+        let r_half: i64 = m.rope_dim / 2
+        let tbase: i64 = pos * r_half
+        let q_base_a: i64 = a * m.q_dim
+        let k_base_a: i64 = a * m.kv_dim
+        for h in 0..m.n_heads {
+          let hb: i64 = q_base_a + h * m.head_dim
+          for ri in 0..r_half {
+            let c: f32 = m.rope_cos[tbase + ri]
+            let s: f32 = m.rope_sin[tbase + ri]
+            if m.rope_neox {
+              let x0: f32 = ws.q[hb + ri]
+              let x1: f32 = ws.q[hb + ri + r_half]
+              ws.q[hb + ri] = x0 * c - x1 * s
+              ws.q[hb + ri + r_half] = x0 * s + x1 * c
+            } else {
+              let x0: f32 = ws.q[hb + 2 * ri]
+              let x1: f32 = ws.q[hb + 2 * ri + 1]
+              ws.q[hb + 2 * ri] = x0 * c - x1 * s
+              ws.q[hb + 2 * ri + 1] = x0 * s + x1 * c
+            }
+          }
+        }
+        for h in 0..m.n_kv_heads {
+          let hb: i64 = k_base_a + h * m.head_dim
+          for ri in 0..r_half {
+            let c: f32 = m.rope_cos[tbase + ri]
+            let s: f32 = m.rope_sin[tbase + ri]
+            if m.rope_neox {
+              let x0: f32 = ws.k[hb + ri]
+              let x1: f32 = ws.k[hb + ri + r_half]
+              ws.k[hb + ri] = x0 * c - x1 * s
+              ws.k[hb + ri + r_half] = x0 * s + x1 * c
+            } else {
+              let x0: f32 = ws.k[hb + 2 * ri]
+              let x1: f32 = ws.k[hb + 2 * ri + 1]
+              ws.k[hb + 2 * ri] = x0 * c - x1 * s
+              ws.k[hb + 2 * ri + 1] = x0 * s + x1 * c
+            }
+          }
+        }
+      } else {
+        rope_apply_offset(ws.q, a * m.q_dim, m.n_heads, m.head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
+        rope_apply_offset(ws.k, a * m.kv_dim, m.n_kv_heads, m.head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
+      }
 
       # Quantize-on-write K/V directly into physical 16-token KV page
       for d in 0..m.kv_dim {
@@ -333,14 +400,24 @@ pub fn batch_forward_step(
       rmsnorm_slice_quant(ws.xb, a * dim, ws.x, a * dim, g.data, fn_off, fn_tid, dim, m.rms_eps, m.norm_offset)
     }
 
-    matmat_tensor_batch(ws.hb, g, vec_i64_get(m.l_wgate, l), ws.xb, n_act)
-    matmat_tensor_batch(ws.hb2, g, vec_i64_get(m.l_wup, l), ws.xb, n_act)
+    if n_act == 1 {
+      let wg_i: i64 = vec_i64_get(m.l_wgate, l)
+      let wu_i: i64 = vec_i64_get(m.l_wup, l)
+      matvec_gate_up_fused(
+        ws.hb, g.data, gguf_tensor_abs_offset(g, wg_i), gguf_tensor_type(g, wg_i),
+        ws.hb2, g.data, gguf_tensor_abs_offset(g, wu_i), gguf_tensor_type(g, wu_i),
+        hd, dim, ws.xb
+      )
+    } else {
+      matmat_tensor_batch(ws.hb, g, vec_i64_get(m.l_wgate, l), ws.xb, n_act)
+      matmat_tensor_batch(ws.hb2, g, vec_i64_get(m.l_wup, l), ws.xb, n_act)
+    }
 
     let total_hb: i64 = n_act * hd
     if m.use_geglu {
       geglu(ws.hb, ws.hb, ws.hb2, total_hb)
     } else {
-      swiglu(ws.hb, ws.hb, ws.hb2, total_hb)
+      axm_ffi_swiglu_fast(ws.hb, ws.hb, ws.hb2, total_hb)
     }
 
     matmat_tensor_batch(ws.xb2, g, vec_i64_get(m.l_wdown, l), ws.hb, n_act)
@@ -407,7 +484,7 @@ pub fn run_paged_single(
     start_pos = prefix_match_and_attach(pc, pool, block_tables, 0, seq_toks, n_prompt)
   }
 
-  let mut parent_h: u64 = 0
+  let mut parent_h: u64 = prefix_seed_hash(pc.model_fp, pool.kv_type)
   let n_cached_blk: i64 = start_pos / 16
   for bi in 0..n_cached_blk {
     parent_h = prefix_hash_block(parent_h, seq_toks, bi * 16)
@@ -566,7 +643,7 @@ pub fn run_continuous_batch(
       let s_idx: [i64] = alloc_i64(1)
       let s_wb: [i64] = alloc_i64(1)
       s_idx[0] = 0
-      let mut ph: u64 = 0
+      let mut ph: u64 = prefix_seed_hash(pc.model_fp, pool.kv_type)
       for pos in 0..(n_sys_full * 16) {
         s_tok[0] = sys_toks[pos]
         s_pos[0] = pos
@@ -632,7 +709,7 @@ pub fn run_continuous_batch(
         if use_prefix_cache {
           matched = prefix_match_and_attach(pc, pool, block_tables, s * table_stride, tmp_p, plen)
         }
-        let mut ph: u64 = 0
+        let mut ph: u64 = prefix_seed_hash(pc.model_fp, pool.kv_type)
         let n_cb: i64 = matched / 16
         for bi in 0..n_cb {
           ph = prefix_hash_block(ph, tmp_p, bi * 16)

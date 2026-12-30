@@ -35,22 +35,44 @@ double      axm_ffi_str_to_f64(const char *s);
 const char *axm_ffi_f64_to_str(double v);
 const char *axm_ffi_f64_to_sci(double v);
 
-/* Raw unbuffered stdout/stdin & file write for streaming CLI, REPL, and logit dump */
+/* Raw unbuffered stdout/stdin, buffer zeroing, & thread control */
 void        axm_ffi_stdout_byte(int64_t b);
 void        axm_ffi_stdout_bytes(const char *s, int64_t len);
 void        axm_ffi_stdout_flush(void);
 const char *axm_ffi_stdin_line(void);
 int64_t     axm_ffi_write_f32_file(const char *path, const float *data, int64_t count);
+void        axm_ffi_zero_u8(uint8_t *buf, int64_t off, int64_t len);
+void        axm_ffi_zero_f32(float *buf, int64_t len);
+int64_t     axm_ffi_detect_threads(void);
+int64_t     axm_ffi_thread_count(void);
 void        axm_ffi_set_threads(int64_t n);
 
-/* Hardware-accelerated GGML quantization, dequant, GEMV & batched GEMM kernels (v0.4.0) */
+/* Hardware-accelerated GGML quantization, dequant, GEMV & batched GEMM kernels (v0.5.0) */
 void  axm_ffi_dequant_row(const uint8_t *buf, int64_t off, int64_t tid, float *out, int64_t n);
 float axm_ffi_vec_dot_quant_f32(const uint8_t *buf, int64_t off, int64_t tid, const float *x, int64_t x_off, int64_t n);
 void  axm_ffi_matvec_quant(float *out, const uint8_t *w_buf, int64_t w_off, int64_t tid, int64_t rows, int64_t cols, const float *x);
 void  axm_ffi_matmat_quant_batch(float *out_batch, const uint8_t *w_buf, int64_t w_off, int64_t tid, int64_t rows, int64_t cols, const float *x_batch, int64_t n_batch);
+void  axm_ffi_matvec_qkv_fused(
+    float *q_out, const uint8_t *wq, int64_t wq_off, int64_t tq, int64_t rq,
+    float *k_out, const uint8_t *wk, int64_t wk_off, int64_t tk, int64_t rk,
+    float *v_out, const uint8_t *wv, int64_t wv_off, int64_t tv, int64_t rv,
+    int64_t cols, const float *x
+);
+void  axm_ffi_matvec_gate_up_fused(
+    float *g_out, const uint8_t *wg, int64_t wg_off, int64_t tg,
+    float *u_out, const uint8_t *wu, int64_t wu_off, int64_t tu,
+    int64_t rows, int64_t cols, const float *x
+);
+void    axm_ffi_swiglu_fast(float *out, const float *gate, const float *up, int64_t n);
+int64_t axm_ffi_argmax_f32(const float *logits, int64_t n);
+void    axm_ffi_rope_apply_table(
+    float *x, int64_t x_off, int64_t n_heads, int64_t head_dim, int64_t rope_dim,
+    const float *cos_tab, const float *sin_tab, int64_t neox_mode
+);
+int64_t     axm_ffi_test_dequant_all(void);
 const char *axm_ffi_simd_caps(void);
 
-/* Persistent SSD Prefix KV-Cache (atomic write-rename, mode 0600, model fingerprint validation) */
+/* Persistent SSD Prefix KV-Cache (atomic write-rename, mode 0600, model_fp + kv_type validation) */
 uint64_t axm_ffi_model_fingerprint(const uint8_t *buf, int64_t file_size, int64_t data_offset);
 int64_t  axm_ffi_mkdir_p(const char *path);
 int64_t  axm_ffi_kv_block_save(
@@ -67,6 +89,7 @@ int64_t  axm_ffi_kv_block_save(
     int64_t bid,
     int64_t half_page_bytes
 );
+/* Returns 0 on verified HIT, -1 on miss/error (and zeroes destination page on failure). */
 int64_t  axm_ffi_kv_block_load(
     const char *dir,
     uint64_t hash,

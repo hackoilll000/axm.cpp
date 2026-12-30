@@ -13,6 +13,7 @@ pub struct PrefixCache {
   ht_vals: [i64],
   disk_dir: str,
   model_fp: u64,
+  kv_type: i64,
 }
 
 fn next_pow2(n: i64) -> i64 {
@@ -25,6 +26,18 @@ fn next_pow2(n: i64) -> i64 {
 
 fn rotl64(x: u64, r: u64) -> u64 {
   return (x << r) | (x >> (64 - r))
+}
+
+/// Initial hash seed mixing model fingerprint and KV storage format (f16/q8_0/fp8).
+pub fn prefix_seed_hash(model_fp: u64, kv_type: i64) -> u64 {
+  let p1: u64 = 0x9E3779B185EBCA87
+  let p2: u64 = 0xC2B2AE3D27D4EB4F
+  let mut h: u64 = model_fp *% p1
+  h = h ^ (((kv_type as u64) +% 17) *% p2)
+  h = h ^ (h >> 33)
+  h = h *% p2
+  h = h ^ (h >> 29)
+  return h
 }
 
 /// Chained XXH64 content hash for a complete 16-token block.
@@ -66,11 +79,12 @@ pub fn prefix_cache_new(total_blocks: i64) -> PrefixCache {
     ht_vals: ht_vals,
     disk_dir: "",
     model_fp: 0,
+    kv_type: 0,
   }
 }
 
-/// Enable persistent SSD prefix KV-cache backed by atomic 0600 `.kvb` files.
-pub fn prefix_cache_set_disk(pc: PrefixCache, dir: str, model_fp: u64) -> PrefixCache {
+/// Configure model fingerprint & KV type (and optional persistent SSD `.kvb` cache dir).
+pub fn prefix_cache_set_context(pc: PrefixCache, dir: str, model_fp: u64, kv_type: i64) -> PrefixCache {
   if !str_eq(dir, "") {
     axm_ffi_mkdir_p(dir)
   }
@@ -81,7 +95,13 @@ pub fn prefix_cache_set_disk(pc: PrefixCache, dir: str, model_fp: u64) -> Prefix
     ht_vals: pc.ht_vals,
     disk_dir: dir,
     model_fp: model_fp,
+    kv_type: kv_type,
   }
+}
+
+/// Enable persistent SSD prefix KV-cache backed by atomic 0600 `.kvb` files.
+pub fn prefix_cache_set_disk(pc: PrefixCache, dir: str, model_fp: u64) -> PrefixCache {
+  return prefix_cache_set_context(pc, dir, model_fp, pc.kv_type)
 }
 
 pub fn prefix_cache_free(pc: PrefixCache) -> void {
@@ -191,6 +211,9 @@ pub fn kv_alloc_block(pool: PagedKvPool, pc: PrefixCache) -> i64 {
     pool.in_cache[bid] = 0
     pool.block_hash[bid] = 0
     pool.tok_valid[bid] = 0
+    let off: i64 = bid * pool.half_page_bytes
+    axm_ffi_zero_u8(pool.pool_k, off, pool.half_page_bytes)
+    axm_ffi_zero_u8(pool.pool_v, off, pool.half_page_bytes)
     return bid
   }
 
@@ -207,6 +230,9 @@ pub fn kv_alloc_block(pool: PagedKvPool, pc: PrefixCache) -> i64 {
       pool.block_hash[cur] = 0
       pool.tok_valid[cur] = 0
       pool.ref_count[cur] = 1
+      let off: i64 = cur * pool.half_page_bytes
+      axm_ffi_zero_u8(pool.pool_k, off, pool.half_page_bytes)
+      axm_ffi_zero_u8(pool.pool_v, off, pool.half_page_bytes)
       return cur
     }
     cur = nxt
@@ -277,7 +303,7 @@ pub fn prefix_match_and_attach(
   let max_match_toks: i64 = n_prompt - 1
   if max_match_toks < 16 { return 0 }
   let n_full: i64 = max_match_toks / 16
-  let mut parent_h: u64 = 0
+  let mut parent_h: u64 = prefix_seed_hash(pc.model_fp, pool.kv_type)
   let mut matched_blocks: i64 = 0
   let has_disk: bool = !str_eq(pc.disk_dir, "") && pc.model_fp != 0
 
@@ -314,6 +340,13 @@ pub fn prefix_match_and_attach(
         parent_h = h
         matched_blocks = matched_blocks + 1
       } else {
+        # Disk miss/error: scrub metadata & bytes before returning page to free-list
+        let doff: i64 = dbid * pool.half_page_bytes
+        axm_ffi_zero_u8(pool.pool_k, doff, pool.half_page_bytes)
+        axm_ffi_zero_u8(pool.pool_v, doff, pool.half_page_bytes)
+        pool.in_cache[dbid] = 0
+        pool.block_hash[dbid] = 0
+        pool.tok_valid[dbid] = 0
         kv_release_block(pool, dbid)
         pool.state[8] = pool.state[8] + 1 # prefix_misses++
         break

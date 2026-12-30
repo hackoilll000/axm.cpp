@@ -1,4 +1,4 @@
-/// AXM.cpp v0.4.0 — Zero-Dependency OpenAI & Anthropic Compatible HTTP/SSE Server (Pure AXM-LANG)
+/// AXM.cpp v0.5.0 — Zero-Dependency OpenAI & Anthropic Compatible HTTP/SSE Server (Pure AXM-LANG)
 /// Endpoints:
 ///   GET  /health
 ///   GET  /v1/models
@@ -255,6 +255,187 @@ fn json_find_matching_end(body: str, start: i64, open_b: i64, close_b: i64) -> i
   return n - 1
 }
 
+/// Strictly validate JSON syntax (balanced {}/[], quoted strings, valid escapes, no trailing junk).
+/// When require_messages is true, also requires a non-empty `"messages": [{...}, ...]` array.
+fn json_validate_request(body: str, require_messages: bool) -> bool {
+  let n: i64 = str_len(body)
+  let start: i64 = skip_json_ws(body, 0, n)
+  if start >= n || axm_ffi_str_byte_at(body, start) != 123 {
+    return false
+  }
+  let stack: [i64] = alloc_i64(128)
+  let mut sp: i64 = 0
+  let mut in_str: bool = false
+  let mut esc: bool = false
+  let mut expect_key: bool = true
+  let mut root_end: i64 = -1
+  let mut p: i64 = start
+
+  while p < n {
+    let c: i64 = axm_ffi_str_byte_at(body, p)
+    if in_str {
+      if esc {
+        # Basic valid JSON escape chars: " \ / b f n r t u
+        if c != 34 && c != 92 && c != 47 && c != 98 && c != 102 && c != 110 && c != 114 && c != 116 && c != 117 {
+          free_buf(stack)
+          return false
+        }
+        esc = false
+      } else if c == 92 {
+        esc = true
+      } else if c == 34 {
+        in_str = false
+        expect_key = false
+      } else if c < 32 {
+        free_buf(stack)
+        return false
+      }
+      p = p + 1
+      continue
+    }
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      p = p + 1
+      continue
+    }
+    if c == 34 {
+      in_str = true
+      p = p + 1
+      continue
+    }
+    if c == 123 { # '{'
+      if sp >= 127 {
+        free_buf(stack)
+        return false
+      }
+      stack[sp] = 123
+      sp = sp + 1
+      expect_key = true
+      p = p + 1
+      continue
+    }
+    if c == 91 { # '['
+      if sp >= 127 {
+        free_buf(stack)
+        return false
+      }
+      stack[sp] = 91
+      sp = sp + 1
+      expect_key = false
+      p = p + 1
+      continue
+    }
+    if c == 125 { # '}'
+      if sp <= 0 || stack[sp - 1] != 123 {
+        free_buf(stack)
+        return false
+      }
+      sp = sp - 1
+      expect_key = false
+      if sp == 0 {
+        root_end = p
+        p = p + 1
+        break
+      }
+      p = p + 1
+      continue
+    }
+    if c == 93 { # ']'
+      if sp <= 0 || stack[sp - 1] != 91 {
+        free_buf(stack)
+        return false
+      }
+      sp = sp - 1
+      expect_key = false
+      p = p + 1
+      continue
+    }
+    if c == 44 { # ','
+      if sp <= 0 {
+        free_buf(stack)
+        return false
+      }
+      if stack[sp - 1] == 123 { expect_key = true }
+      p = p + 1
+      continue
+    }
+    if c == 58 { # ':'
+      if sp <= 0 || stack[sp - 1] != 123 {
+        free_buf(stack)
+        return false
+      }
+      expect_key = false
+      p = p + 1
+      continue
+    }
+    # Inside an object expecting a property name, bare unquoted tokens (e.g. `{bad json`) are invalid!
+    if sp > 0 && stack[sp - 1] == 123 && expect_key {
+      free_buf(stack)
+      return false
+    }
+    # Allowed literal/number starters: t, f, n, -, 0..9
+    if c == 116 { # true
+      if p + 4 > n || !str_eq(str_substr(body, p, p + 4), "true") {
+        free_buf(stack)
+        return false
+      }
+      p = p + 4
+      continue
+    }
+    if c == 102 { # false
+      if p + 5 > n || !str_eq(str_substr(body, p, p + 5), "false") {
+        free_buf(stack)
+        return false
+      }
+      p = p + 5
+      continue
+    }
+    if c == 110 { # null
+      if p + 4 > n || !str_eq(str_substr(body, p, p + 4), "null") {
+        free_buf(stack)
+        return false
+      }
+      p = p + 4
+      continue
+    }
+    if c == 45 || (c >= 48 && c <= 57) {
+      let mut q: i64 = p + 1
+      while q < n {
+        let nc: i64 = axm_ffi_str_byte_at(body, q)
+        if (nc >= 48 && nc <= 57) || nc == 46 || nc == 101 || nc == 69 || nc == 43 || nc == 45 {
+          q = q + 1
+        } else {
+          break
+        }
+      }
+      p = q
+      continue
+    }
+    free_buf(stack)
+    return false
+  }
+
+  free_buf(stack)
+  if in_str || sp != 0 || root_end < 0 {
+    return false
+  }
+  let tail: i64 = skip_json_ws(body, root_end + 1, n)
+  if tail != n {
+    return false
+  }
+  if require_messages {
+    let mpos: i64 = json_find_value_start(body, "messages")
+    if mpos < 0 || mpos >= n || axm_ffi_str_byte_at(body, mpos) != 91 {
+      return false
+    }
+    let mend: i64 = json_find_matching_end(body, mpos, 91, 93)
+    let first_el: i64 = skip_json_ws(body, mpos + 1, mend)
+    if first_el >= mend || axm_ffi_str_byte_at(body, first_el) != 123 {
+      return false
+    }
+  }
+  return true
+}
+
 /// Read a JSON string OR concatenate `"text"` fields from an array of `{"type":"text","text":"..."}` blocks.
 fn json_read_text_or_blocks(body: str, vpos: i64) -> str {
   let n: i64 = str_len(body)
@@ -453,8 +634,9 @@ fn serve_generate_response(
   let p_arr: [i64] = alloc_i64(plen)
   for i in 0..plen { p_arr[i] = vec_i64_get(prompt_ids, i) }
 
+  batch_ws_reset(ws)
   let matched: i64 = prefix_match_and_attach(pc, pool, bt, 0, p_arr, plen)
-  let mut parent_h: u64 = 0
+  let mut parent_h: u64 = prefix_seed_hash(pc.model_fp, pool.kv_type)
   for bi in 0..(matched / 16) {
     parent_h = prefix_hash_block(parent_h, p_arr, bi * 16)
   }
@@ -473,6 +655,7 @@ fn serve_generate_response(
     s_pos[0] = pos
     if !batch_forward_step(m, g, pool, pc, ws, 1, s_tok, s_pos, bt, table_stride, s_idx, s_wb) {
       kv_release_seq(pool, bt, 0, table_stride)
+      batch_ws_reset(ws)
       free_buf(seq_tokens)
       free_buf(s_wb)
       free_buf(s_idx)
@@ -637,6 +820,7 @@ fn serve_generate_response(
   }
 
   kv_release_seq(pool, bt, 0, table_stride)
+  batch_ws_reset(ws)
   free_buf(logits_tmp)
   json_grammar_free(gs)
   vec_i64_free(history)
@@ -685,8 +869,9 @@ fn serve_anthropic_response(
   let p_arr: [i64] = alloc_i64(plen)
   for i in 0..plen { p_arr[i] = vec_i64_get(prompt_ids, i) }
 
+  batch_ws_reset(ws)
   let matched: i64 = prefix_match_and_attach(pc, pool, bt, 0, p_arr, plen)
-  let mut parent_h: u64 = 0
+  let mut parent_h: u64 = prefix_seed_hash(pc.model_fp, pool.kv_type)
   for bi in 0..(matched / 16) {
     parent_h = prefix_hash_block(parent_h, p_arr, bi * 16)
   }
@@ -705,6 +890,7 @@ fn serve_anthropic_response(
     s_pos[0] = pos
     if !batch_forward_step(m, g, pool, pc, ws, 1, s_tok, s_pos, bt, table_stride, s_idx, s_wb) {
       kv_release_seq(pool, bt, 0, table_stride)
+      batch_ws_reset(ws)
       free_buf(seq_tokens)
       free_buf(s_wb)
       free_buf(s_idx)
@@ -841,6 +1027,7 @@ fn serve_anthropic_response(
   }
 
   kv_release_seq(pool, bt, 0, table_stride)
+  batch_ws_reset(ws)
   free_buf(logits_tmp)
   vec_i64_free(history)
   free_buf(seed_box)
@@ -880,7 +1067,9 @@ pub fn run_http_server(
   if str_eq(model_id, "") { model_id = "axmcpp-model" }
   let esc_model: str = json_escape(model_id)
 
-  io.print("AXM.cpp OpenAI server listening on http://{host}:{port} (model={model_id}, agents_max={agents_max}, prefix_cache=true, speculative={has_draft})")
+  let simd_boot: str = axm_ffi_simd_caps()
+  let thr_boot: i64 = axm_ffi_thread_count()
+  io.print("AXM.cpp v0.5.0 server listening on http://{host}:{port} (model={model_id}, simd={simd_boot}, threads={thr_boot}, agents_max={agents_max}, prefix_cache=true, speculative={has_draft})")
   axm_ffi_stdout_flush()
 
   let ws: BatchWorkspace = batch_ws_new(m, 1)
@@ -913,14 +1102,17 @@ pub fn run_http_server(
       if has_disk { disk_str = "true" }
       let cf_name: str = tok_chat_family_name(tk.chat_family)
       let simd_s: str = axm_ffi_simd_caps()
-      let hsb: StrBuf = strbuf_with_capacity(320)
-      strbuf_push(hsb, "{\"status\":\"ok\",\"version\":\"0.4.0\",\"model\":\"")
+      let hsb: StrBuf = strbuf_with_capacity(384)
+      let thr_cnt: i64 = axm_ffi_thread_count()
+      strbuf_push(hsb, "{\"status\":\"ok\",\"version\":\"0.5.0\",\"model\":\"")
       strbuf_push(hsb, esc_model)
       strbuf_push(hsb, "\",\"chat_template_family\":\"")
       strbuf_push(hsb, cf_name)
       strbuf_push(hsb, "\",\"simd_caps\":\"")
       strbuf_push(hsb, json_escape(simd_s))
-      strbuf_push(hsb, "\",\"agents_max\":")
+      strbuf_push(hsb, "\",\"threads\":")
+      strbuf_push_i64(hsb, thr_cnt)
+      strbuf_push(hsb, ",\"agents_max\":")
       strbuf_push_i64(hsb, agents_max)
       strbuf_push(hsb, ",\"prefix_cache_enabled\":true,\"kv_cache_dir_enabled\":")
       strbuf_push(hsb, disk_str)
@@ -944,51 +1136,59 @@ pub fn run_http_server(
       send_http_json(cfd, "200 OK", mbody)
     } else if str_eq(method, "POST") && (str_eq(path, "/v1/completions") || str_eq(path, "/v1/chat/completions")) {
       let is_chat: bool = str_eq(path, "/v1/chat/completions")
-      let mut prompt: str = ""
-      if is_chat {
-        prompt = extract_chat_prompt(tk, body)
+      if !json_validate_request(body, is_chat) {
+        send_http_json(cfd, "400 Bad Request", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Invalid JSON request body\"}}")
       } else {
-        prompt = srv_json_get_str(body, "prompt", "")
+        let mut prompt: str = ""
+        if is_chat {
+          prompt = extract_chat_prompt(tk, body)
+        } else {
+          prompt = srv_json_get_str(body, "prompt", "")
+        }
+        let stream: bool = json_get_bool(body, "stream", false)
+        let req_temp: f32 = json_get_f64(body, "temperature", 0.0) as f32
+        let req_top_p: f32 = json_get_f64(body, "top_p", 0.95) as f32
+        let req_max_tok: i64 = srv_json_get_i64(body, "max_tokens", default_max_tokens)
+        let req_seed_i64: i64 = srv_json_get_i64(body, "seed", default_seed as i64)
+        let use_json: bool = json_wants_json_object(body)
+        let scfg = SamplerConfig {
+          temperature: req_temp,
+          top_k: 40,
+          top_p: req_top_p,
+          min_p: 0.05 as f32,
+          repeat_penalty: 1.0 as f32,
+          repeat_window: 64,
+        }
+        serve_generate_response(
+          cfd, m, g, tk, pool, pc, ws, model_id, is_chat, prompt,
+          req_max_tok, scfg, req_seed_i64 as u64, stream, use_json, req_num
+        )
+        req_num = req_num + 1
       }
-      let stream: bool = json_get_bool(body, "stream", false)
-      let req_temp: f32 = json_get_f64(body, "temperature", 0.0) as f32
-      let req_top_p: f32 = json_get_f64(body, "top_p", 0.95) as f32
-      let req_max_tok: i64 = srv_json_get_i64(body, "max_tokens", default_max_tokens)
-      let req_seed_i64: i64 = srv_json_get_i64(body, "seed", default_seed as i64)
-      let use_json: bool = json_wants_json_object(body)
-      let scfg = SamplerConfig {
-        temperature: req_temp,
-        top_k: 40,
-        top_p: req_top_p,
-        min_p: 0.05 as f32,
-        repeat_penalty: 1.0 as f32,
-        repeat_window: 64,
-      }
-      serve_generate_response(
-        cfd, m, g, tk, pool, pc, ws, model_id, is_chat, prompt,
-        req_max_tok, scfg, req_seed_i64 as u64, stream, use_json, req_num
-      )
-      req_num = req_num + 1
     } else if str_eq(method, "POST") && str_eq(path, "/v1/messages") {
-      let prompt: str = extract_anthropic_prompt(tk, body)
-      let stream: bool = json_get_bool(body, "stream", false)
-      let req_temp: f32 = json_get_f64(body, "temperature", 0.0) as f32
-      let req_top_p: f32 = json_get_f64(body, "top_p", 0.95) as f32
-      let req_max_tok: i64 = srv_json_get_i64(body, "max_tokens", default_max_tokens)
-      let req_seed_i64: i64 = srv_json_get_i64(body, "seed", default_seed as i64)
-      let scfg = SamplerConfig {
-        temperature: req_temp,
-        top_k: 40,
-        top_p: req_top_p,
-        min_p: 0.05 as f32,
-        repeat_penalty: 1.0 as f32,
-        repeat_window: 64,
+      if !json_validate_request(body, true) {
+        send_http_json(cfd, "400 Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Invalid JSON request body\"}}")
+      } else {
+        let prompt: str = extract_anthropic_prompt(tk, body)
+        let stream: bool = json_get_bool(body, "stream", false)
+        let req_temp: f32 = json_get_f64(body, "temperature", 0.0) as f32
+        let req_top_p: f32 = json_get_f64(body, "top_p", 0.95) as f32
+        let req_max_tok: i64 = srv_json_get_i64(body, "max_tokens", default_max_tokens)
+        let req_seed_i64: i64 = srv_json_get_i64(body, "seed", default_seed as i64)
+        let scfg = SamplerConfig {
+          temperature: req_temp,
+          top_k: 40,
+          top_p: req_top_p,
+          min_p: 0.05 as f32,
+          repeat_penalty: 1.0 as f32,
+          repeat_window: 64,
+        }
+        serve_anthropic_response(
+          cfd, m, g, tk, pool, pc, ws, model_id, prompt,
+          req_max_tok, scfg, req_seed_i64 as u64, stream, req_num
+        )
+        req_num = req_num + 1
       }
-      serve_anthropic_response(
-        cfd, m, g, tk, pool, pc, ws, model_id, prompt,
-        req_max_tok, scfg, req_seed_i64 as u64, stream, req_num
-      )
-      req_num = req_num + 1
     } else {
       send_http_json(cfd, "404 Not Found", "{\"error\":{\"message\":\"Not found\"}}")
     }

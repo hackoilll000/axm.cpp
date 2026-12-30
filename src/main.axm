@@ -1,10 +1,12 @@
-/// AXM.cpp — Standalone Local LLM Inference Engine CLI (Phase 1)
+/// AXM.cpp v0.5.0 — Standalone Local LLM Inference Engine CLI
 /// Commands:
-///   axmcpp info -m <model.gguf>
-///   axmcpp run  -m <model.gguf> -p "<prompt>" [options]
-///   axmcpp chat -m <model.gguf> [options]
+///   axmcpp info  -m <model.gguf>
+///   axmcpp run   -m <model.gguf> -p "<prompt>" [options]
+///   axmcpp batch -m <model.gguf> --system "<shared>" --prompts-file <file.txt> --agents N
+///   axmcpp serve -m <model.gguf> [--host 127.0.0.1] [--port 8080] [--agents 64]
+///   axmcpp chat  -m <model.gguf> [options]
 ///   axmcpp test-tok -m <model.gguf> -t "<text>"
-///   axmcpp dump-quant -m <model.gguf> --tensor <name> --out <path>
+///   axmcpp test-dequant [-m <model.gguf> [--tensor <name>] [--out <path>]]
 /// License: Apache-2.0
 
 import "src/ffi.axm"
@@ -25,26 +27,27 @@ import "src/gpu_wgpu.axm"
 
 fn print_usage() -> void {
   let simd_s: str = axm_ffi_simd_caps()
-  io.print("AXM.cpp 0.4.0 — Standalone Local LLM Inference Engine (Apache-2.0, SIMD: {simd_s})")
+  let thr_n: i64 = axm_ffi_detect_threads()
+  io.print("AXM.cpp 0.5.0 — Standalone Local LLM Inference Engine (Apache-2.0, SIMD: {simd_s}, auto-threads: {thr_n})")
   io.print("Usage:")
   io.print("  axmcpp info  -m <model.gguf>")
   io.print("  axmcpp run   -m <model.gguf> -p \"<prompt>\" [--chat] [--system \"<sys>\"] [--max-tokens N]")
   io.print("               [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--seed N]")
-  io.print("               [--ctx-size N] [--threads N] [--max-ram-mb N] [--kv-f16]")
+  io.print("               [--ctx-size N] [--threads N (0=auto)] [--max-ram-mb N] [--kv-f16]")
   io.print("               [--kv-type f16|q8_0|fp8] [--kv-cache-dir <dir>] [--kv-stats] [--no-bos]")
-  io.print("               [--dump-logits <path>] [--print-ids]")
+  io.print("               [--dump-logits <path>] [--print-ids] [--no-prefix-cache]")
   io.print("               [--draft-model <draft.gguf>] [--draft-k N] [--spec-stats] [--json] [--gpu-layers <N|all>]")
   io.print("  axmcpp batch -m <model.gguf> --system \"<shared>\" --prompts-file <file.txt> --agents N")
   io.print("               [--max-tokens N] [--temp F] [--seed N] [--kv-type f16|q8_0|fp8] [--kv-cache-dir <dir>]")
-  io.print("               [--max-ram-mb N] [--max-blocks N] [--ctx-size N] [--threads N]")
+  io.print("               [--max-ram-mb N] [--max-blocks N] [--ctx-size N] [--threads N (0=auto)]")
   io.print("               [--no-prefix-cache] [--no-bos] [--print-ids]")
   io.print("  axmcpp serve -m <model.gguf> [--host 127.0.0.1] [--port 8080] [--agents 64]")
   io.print("               [--kv-type f16|q8_0|fp8] [--kv-cache-dir <dir>] [--draft-model <draft.gguf>] [--max-ram-mb N]")
-  io.print("               [--ctx-size N] [--threads N] [--max-tokens N] [--seed N] [--gpu-layers <N|all>]")
+  io.print("               [--ctx-size N] [--threads N (0=auto)] [--max-tokens N] [--seed N] [--gpu-layers <N|all>]")
   io.print("  axmcpp chat  -m <model.gguf> [--system \"<sys>\"] [--ctx-size N] [--max-tokens N] [--temp F] [--seed N]")
-  io.print("               [--threads N] [--max-ram-mb N] [--kv-f16] [--no-bos]")
+  io.print("               [--threads N (0=auto)] [--max-ram-mb N] [--kv-f16] [--no-bos]")
   io.print("  axmcpp test-tok     -m <model.gguf> -t \"<text>\" [--no-bos]")
-  io.print("  axmcpp test-dequant -m <model.gguf> --tensor <name> --out <path>")
+  io.print("  axmcpp test-dequant [-m <model.gguf> [--tensor <name>] [--out <path>]]")
   io.print("  axmcpp test-gpt2-bpe")
   io.print("  axmcpp test-flash")
   io.print("  axmcpp test-kv-pool")
@@ -173,7 +176,7 @@ fn run_test_kv_pool() -> i32 {
       seq_toks[t] = (s * 1000) + t
     }
     let matched: i64 = prefix_match_and_attach(pc, pool, bt_a, 0, seq_toks, 40)
-    let mut ph: u64 = 0
+    let mut ph: u64 = prefix_seed_hash(pc.model_fp, pool.kv_type)
     for bi in 0..(matched / 16) {
       ph = prefix_hash_block(ph, seq_toks, bi * 16)
     }
@@ -431,8 +434,15 @@ pub fn main() -> i32 uses fs.read, fs.write {
     }
   }
 
-  if threads > 0 {
-    axm_ffi_set_threads(threads)
+  if threads <= 0 {
+    threads = axm_ffi_detect_threads()
+  }
+  axm_ffi_set_threads(threads)
+
+  if str_eq(cmd, "test-dequant") && str_eq(model_path, "") {
+    let rc_dq: i64 = axm_ffi_test_dequant_all()
+    if rc_dq != 0 { return 1 }
+    return 0
   }
 
   if str_eq(model_path, "") {
@@ -453,7 +463,23 @@ pub fn main() -> i32 uses fs.read, fs.write {
   }
 
   if str_eq(cmd, "test-dequant") {
-    let tidx: i64 = gguf_find_tensor(g, tensor_name)
+    let mut tidx: i64 = -1
+    if str_eq(tensor_name, "") {
+      for ti in 0..g.tensor_count {
+        let tt: i64 = gguf_tensor_type(g, ti)
+        if tt != 0 {
+          tidx = ti
+          tensor_name = gguf_tensor_name(g, ti)
+          break
+        }
+      }
+      if tidx < 0 && g.tensor_count > 0 {
+        tidx = 0
+        tensor_name = gguf_tensor_name(g, 0)
+      }
+    } else {
+      tidx = gguf_find_tensor(g, tensor_name)
+    }
     if tidx < 0 {
       sys_eprintln(str_concat("error: tensor not found: ", tensor_name))
       gguf_close(g)
@@ -617,11 +643,8 @@ pub fn main() -> i32 uses fs.read, fs.write {
       let mut mb: i64 = max_ram_mb
       if mb <= 0 { mb = 32 }
       let tgt_pool: PagedKvPool = kv_pool_new(m.n_layers, m.n_kv_heads, m.head_dim, kv_type, mb, max_blocks)
-      let mut tgt_pc: PrefixCache = prefix_cache_new(tgt_pool.total_blocks)
-      if !str_eq(kv_cache_dir, "") {
-        let mfp: u64 = axm_ffi_model_fingerprint(g.data, g.file_size, g.data_offset)
-        tgt_pc = prefix_cache_set_disk(tgt_pc, kv_cache_dir, mfp)
-      }
+      let mfp_d: u64 = axm_ffi_model_fingerprint(g.data, g.file_size, g.data_offset)
+      let tgt_pc: PrefixCache = prefix_cache_set_context(prefix_cache_new(tgt_pool.total_blocks), kv_cache_dir, mfp_d, kv_type)
       let dft_pool: PagedKvPool = kv_pool_new(dm.n_layers, dm.n_kv_heads, dm.head_dim, kv_type, mb, max_blocks)
       let dft_pc: PrefixCache = prefix_cache_new(dft_pool.total_blocks)
       let rc: i32 = run_speculative(m, g, dm, dg, tk, tgt_pool, tgt_pc, dft_pool, dft_pc, prompt_ids, draft_k, max_tokens, scfg, seed, use_json, print_ids, spec_stats || true)
@@ -651,11 +674,8 @@ pub fn main() -> i32 uses fs.read, fs.write {
       let mut mb: i64 = max_ram_mb
       if mb <= 0 { mb = 32 }
       let pool: PagedKvPool = kv_pool_new(m.n_layers, m.n_kv_heads, m.head_dim, kv_type, mb, max_blocks)
-      let mut pc: PrefixCache = prefix_cache_new(pool.total_blocks)
-      if !str_eq(kv_cache_dir, "") {
-        let mfp: u64 = axm_ffi_model_fingerprint(g.data, g.file_size, g.data_offset)
-        pc = prefix_cache_set_disk(pc, kv_cache_dir, mfp)
-      }
+      let mfp_p: u64 = axm_ffi_model_fingerprint(g.data, g.file_size, g.data_offset)
+      let pc: PrefixCache = prefix_cache_set_context(prefix_cache_new(pool.total_blocks), kv_cache_dir, mfp_p, kv_type)
       let ws: BatchWorkspace = batch_ws_new(m, 1)
       let rc: i32 = run_paged_single(m, g, tk, pool, pc, ws, prompt_ids, max_tokens, scfg, seed, use_prefix_cache, print_ids, dump_logits_path)
       if kv_stats {
@@ -857,11 +877,8 @@ pub fn main() -> i32 uses fs.read, fs.write {
     let mut mb: i64 = max_ram_mb
     if mb <= 0 { mb = 64 }
     let pool: PagedKvPool = kv_pool_new(m.n_layers, m.n_kv_heads, m.head_dim, kv_type, mb, max_blocks)
-    let mut pc: PrefixCache = prefix_cache_new(pool.total_blocks)
-    if !str_eq(kv_cache_dir, "") {
-      let mfp: u64 = axm_ffi_model_fingerprint(g.data, g.file_size, g.data_offset)
-      pc = prefix_cache_set_disk(pc, kv_cache_dir, mfp)
-    }
+    let mfp_b: u64 = axm_ffi_model_fingerprint(g.data, g.file_size, g.data_offset)
+    let pc: PrefixCache = prefix_cache_set_context(prefix_cache_new(pool.total_blocks), kv_cache_dir, mfp_b, kv_type)
     let scfg = SamplerConfig {
       temperature: temp,
       top_k: top_k,
@@ -893,11 +910,8 @@ pub fn main() -> i32 uses fs.read, fs.write {
     let mut mb: i64 = max_ram_mb
     if mb <= 0 { mb = 64 }
     let pool: PagedKvPool = kv_pool_new(m.n_layers, m.n_kv_heads, m.head_dim, kv_type, mb, max_blocks)
-    let mut pc: PrefixCache = prefix_cache_new(pool.total_blocks)
-    if !str_eq(kv_cache_dir, "") {
-      let mfp: u64 = axm_ffi_model_fingerprint(g.data, g.file_size, g.data_offset)
-      pc = prefix_cache_set_disk(pc, kv_cache_dir, mfp)
-    }
+    let mfp_s: u64 = axm_ffi_model_fingerprint(g.data, g.file_size, g.data_offset)
+    let pc: PrefixCache = prefix_cache_set_context(prefix_cache_new(pool.total_blocks), kv_cache_dir, mfp_s, kv_type)
     let has_draft: bool = !str_eq(draft_model_path, "")
     let rc: i32 = run_http_server(m, g, tk, pool, pc, host, port, max_agents, max_tokens, seed, has_draft)
     prefix_cache_free(pc)

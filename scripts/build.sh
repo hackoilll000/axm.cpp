@@ -19,9 +19,9 @@ fi
 mkdir -p build
 
 echo "[1/3] Compiling minimal C11 FFI shim (ffi/axm_ffi.c + ffi/wgpu_bridge.c)..."
-gcc -std=c11 -O3 -march=native -flto -fopenmp -Wall -Wextra -Werror -DNDEBUG \
+gcc -std=c11 -O3 -flto -fno-asynchronous-unwind-tables -fno-unwind-tables -pthread -Wall -Wextra -Werror -DNDEBUG \
   -c ffi/axm_ffi.c -o build/axm_ffi.o
-gcc -std=c11 -O3 -march=native -flto -Wall -Wextra -Werror -DNDEBUG \
+gcc -std=c11 -O3 -flto -fno-asynchronous-unwind-tables -fno-unwind-tables -Wall -Wextra -Werror -DNDEBUG \
   -c ffi/wgpu_bridge.c -o build/wgpu_bridge.o
 
 echo "[2/3] Compiling AXM.cpp (src/main.axm) with $("$AXMC_BIN" version)..."
@@ -30,7 +30,7 @@ echo "[2/3] Compiling AXM.cpp (src/main.axm) with $("$AXMC_BIN" version)..."
   --release \
   --link=build/axm_ffi.o \
   --link=build/wgpu_bridge.o \
-  --link=-fopenmp \
+  --link=-lpthread \
   --link=-lm \
   --link=-ldl \
   --toml=axm.toml \

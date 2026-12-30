@@ -323,7 +323,7 @@ rm -rf "$TMP_QUANT_DIR" "$TMP_QUANT_GGUF"
 echo "=== [3/6] Real HuggingFace GGUF smoke test (SmolLM2-135M-Instruct-Q4_K_M) ==="
 HF_DIR="/tmp/hf_models"
 HF_MODEL="$HF_DIR/SmolLM2-135M-Instruct-Q4_K_M.gguf"
-if [[ ! -f "$HF_MODEL" ]]; then
+if [[ ! -f "$HF_MODEL" && "${AXM_FETCH_HF:-0}" == "1" ]]; then
   mkdir -p "$HF_DIR"
   HF_URL="https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf"
   echo "  Checking/downloading SmolLM2-135M-Instruct-Q4_K_M.gguf into /tmp/hf_models/..."
@@ -381,7 +381,7 @@ for _ in range(50):
         with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
             h = json.loads(r.read())
             assert h["status"] == "ok"
-            assert h["version"] == "0.4.0"
+            assert h["version"] == "0.5.0"
             assert h["agents_max"] == 64
             assert h["kv_cache_dir_enabled"] is True
             print("  PASS GET /health:", h)

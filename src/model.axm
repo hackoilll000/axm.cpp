@@ -168,6 +168,8 @@ pub struct TransformerModel {
   buf_logits: [f32],
   buf_probs: [f32],
   buf_idxs: [i64],
+  rope_cos: [f32],
+  rope_sin: [f32],
 }
 
 fn layer_tensor_name(layer: i64, suffix: str) -> str {
@@ -244,8 +246,9 @@ pub fn model_init(g: GgufModel, ctx_override: i64, max_ram_mb: i64, kv_f16: bool
   # Compute exact arena requirement and enforce --max-ram-mb
   let mut kv_elem_bytes: i64 = 4
   if kv_f16 { kv_elem_bytes = 2 }
+  let rope_half: i64 = rope_dim / 2
   let kv_bytes: i64 = 2 * n_layers * ctx_size * kv_dim * kv_elem_bytes
-  let act_bytes: i64 = (dim * 4 + q_dim * 2 + kv_dim * 2 + n_heads * ctx_size + hidden_dim * 2 + vocab_size * 3) * 8 + 65536
+  let act_bytes: i64 = (dim * 4 + q_dim * 2 + kv_dim * 2 + n_heads * ctx_size + hidden_dim * 2 + vocab_size * 3 + ctx_size * rope_half * 2) * 8 + 65536
   let needed_mb: i64 = (kv_bytes + act_bytes) / (1024 * 1024) + 2
   let mut budget_mb: i64 = max_ram_mb
   if budget_mb <= 0 {
@@ -294,6 +297,23 @@ pub fn model_init(g: GgufModel, ctx_override: i64, max_ram_mb: i64, kv_f16: bool
     vec_i64_push(l_wup, gguf_find_tensor(g, layer_tensor_name(l, "ffn_up.weight")))
     vec_i64_push(l_wdown, gguf_find_tensor(g, layer_tensor_name(l, "ffn_down.weight")))
     vec_i64_push(l_post_ffw_norm, gguf_find_tensor(g, layer_tensor_name(l, "post_ffw_norm.weight")))
+  }
+
+  let rope_tab_sz: i64 = ctx_size * rope_half
+  let mut alloc_rt: i64 = rope_tab_sz
+  if alloc_rt < 16 { alloc_rt = 16 }
+  let rope_cos: [f32] = alloc_f32(alloc_rt)
+  let rope_sin: [f32] = alloc_f32(alloc_rt)
+  if rope_half > 0 {
+    for i in 0..rope_half {
+      let exp_val: f32 = ((2 * i) as f32) / (rope_dim as f32)
+      let freq: f32 = 1.0 / axm_ffi_powf(g.rope_freq_base, exp_val)
+      for p in 0..ctx_size {
+        let angle: f32 = (p as f32) * freq
+        rope_cos[p * rope_half + i] = axm_ffi_cosf(angle)
+        rope_sin[p * rope_half + i] = axm_ffi_sinf(angle)
+      }
+    }
   }
 
   let valid: bool = g.valid && t_embd >= 0 && t_out_norm >= 0 && t_output >= 0 && dim > 0 && n_layers > 0 && n_heads > 0
@@ -352,6 +372,8 @@ pub fn model_init(g: GgufModel, ctx_override: i64, max_ram_mb: i64, kv_f16: bool
     buf_logits: tarena_alloc_f32(ta, vocab_size),
     buf_probs: tarena_alloc_f32(ta, vocab_size),
     buf_idxs: alloc_i64(vocab_size),
+    rope_cos: rope_cos,
+    rope_sin: rope_sin,
   }
 }
 
@@ -372,8 +394,33 @@ pub fn model_free(m: TransformerModel) -> void {
   vec_i64_free(m.l_wup)
   vec_i64_free(m.l_wdown)
   vec_i64_free(m.l_post_ffw_norm)
+  free_buf(m.rope_cos)
+  free_buf(m.rope_sin)
   free_buf(m.buf_idxs)
   tarena_free(m.arena)
+}
+
+fn rope_apply_cached(x: [f32], n_heads: i64, head_dim: i64, rope_dim: i64, pos: i64, cos_tab: [f32], sin_tab: [f32], neox_mode: bool) -> void {
+  let half: i64 = rope_dim / 2
+  let tbase: i64 = pos * half
+  for h in 0..n_heads {
+    let base: i64 = h * head_dim
+    for i in 0..half {
+      let c: f32 = cos_tab[tbase + i]
+      let s: f32 = sin_tab[tbase + i]
+      if neox_mode {
+        let x0: f32 = x[base + i]
+        let x1: f32 = x[base + i + half]
+        x[base + i] = x0 * c - x1 * s
+        x[base + i + half] = x0 * s + x1 * c
+      } else {
+        let x0: f32 = x[base + 2 * i]
+        let x1: f32 = x[base + 2 * i + 1]
+        x[base + 2 * i] = x0 * c - x1 * s
+        x[base + 2 * i + 1] = x0 * s + x1 * c
+      }
+    }
+  }
 }
 
 fn matvec_tensor(out: [f32], g: GgufModel, tidx: i64, x: [f32]) -> void {
@@ -410,10 +457,16 @@ pub fn model_forward(m: TransformerModel, g: GgufModel, token_id: i64, pos: i64)
     let an_idx: i64 = vec_i64_get(m.l_attn_norm, l)
     rmsnorm_quant(m.buf_xb, m.buf_x, g.data, gguf_tensor_abs_offset(g, an_idx), gguf_tensor_type(g, an_idx), m.dim, m.rms_eps, m.norm_offset)
 
-    # Q, K, V projections (+ optional biases for Qwen2)
-    matvec_tensor(m.buf_q, g, vec_i64_get(m.l_wq, l), m.buf_xb)
-    matvec_tensor(m.buf_k, g, vec_i64_get(m.l_wk, l), m.buf_xb)
-    matvec_tensor(m.buf_v, g, vec_i64_get(m.l_wv, l), m.buf_xb)
+    # Fused Q, K, V projections (quantize x ONCE per attention block)
+    let wq_i: i64 = vec_i64_get(m.l_wq, l)
+    let wk_i: i64 = vec_i64_get(m.l_wk, l)
+    let wv_i: i64 = vec_i64_get(m.l_wv, l)
+    matvec_qkv_fused(
+      m.buf_q, g.data, gguf_tensor_abs_offset(g, wq_i), gguf_tensor_type(g, wq_i), gguf_tensor_ne1(g, wq_i),
+      m.buf_k, g.data, gguf_tensor_abs_offset(g, wk_i), gguf_tensor_type(g, wk_i), gguf_tensor_ne1(g, wk_i),
+      m.buf_v, g.data, gguf_tensor_abs_offset(g, wv_i), gguf_tensor_type(g, wv_i), gguf_tensor_ne1(g, wv_i),
+      m.dim, m.buf_xb
+    )
     add_bias_tensor(m.buf_q, g, vec_i64_get(m.l_bq, l), m.q_dim)
     add_bias_tensor(m.buf_k, g, vec_i64_get(m.l_bk, l), m.kv_dim)
     add_bias_tensor(m.buf_v, g, vec_i64_get(m.l_bv, l), m.kv_dim)
@@ -436,9 +489,14 @@ pub fn model_forward(m: TransformerModel, g: GgufModel, token_id: i64, pos: i64)
       }
     }
 
-    # RoPE (interleaved for Llama, Neox half-split for Qwen/Gemma)
-    rope_apply(m.buf_q, m.n_heads, m.head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
-    rope_apply(m.buf_k, m.n_kv_heads, m.head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
+    # RoPE via precomputed cos/sin table (zero powf/sinf/cosf in decode)
+    if pos < m.ctx_size {
+      rope_apply_cached(m.buf_q, m.n_heads, m.head_dim, m.rope_dim, pos, m.rope_cos, m.rope_sin, m.rope_neox)
+      rope_apply_cached(m.buf_k, m.n_kv_heads, m.head_dim, m.rope_dim, pos, m.rope_cos, m.rope_sin, m.rope_neox)
+    } else {
+      rope_apply(m.buf_q, m.n_heads, m.head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
+      rope_apply(m.buf_k, m.n_kv_heads, m.head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
+    }
 
     # Store K and V into contiguous KV cache
     kv_store(m.kv, l, pos, m.buf_k, m.buf_v)
@@ -496,13 +554,18 @@ pub fn model_forward(m: TransformerModel, g: GgufModel, token_id: i64, pos: i64)
     let fn_idx: i64 = vec_i64_get(m.l_ffn_norm, l)
     rmsnorm_quant(m.buf_xb, m.buf_x, g.data, gguf_tensor_abs_offset(g, fn_idx), gguf_tensor_type(g, fn_idx), m.dim, m.rms_eps, m.norm_offset)
 
-    # Gate & Up projections -> SwiGLU (Llama/Qwen) or GeGLU (Gemma)
-    matvec_tensor(m.buf_hb, g, vec_i64_get(m.l_wgate, l), m.buf_xb)
-    matvec_tensor(m.buf_hb2, g, vec_i64_get(m.l_wup, l), m.buf_xb)
+    # Fused Gate & Up projections (quantize x ONCE per FFN block) -> SwiGLU / GeGLU
+    let wg_i: i64 = vec_i64_get(m.l_wgate, l)
+    let wu_i: i64 = vec_i64_get(m.l_wup, l)
+    matvec_gate_up_fused(
+      m.buf_hb, g.data, gguf_tensor_abs_offset(g, wg_i), gguf_tensor_type(g, wg_i),
+      m.buf_hb2, g.data, gguf_tensor_abs_offset(g, wu_i), gguf_tensor_type(g, wu_i),
+      m.hidden_dim, m.dim, m.buf_xb
+    )
     if m.use_geglu {
       geglu(m.buf_hb, m.buf_hb, m.buf_hb2, m.hidden_dim)
     } else {
-      swiglu(m.buf_hb, m.buf_hb, m.buf_hb2, m.hidden_dim)
+      axm_ffi_swiglu_fast(m.buf_hb, m.buf_hb, m.buf_hb2, m.hidden_dim)
     }
 
     # Down projection + optional post-FFN norm + residual

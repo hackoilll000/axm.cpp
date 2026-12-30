@@ -26,15 +26,7 @@ pub fn rng_next_f32(seed_box: [u64]) -> f32 {
 }
 
 pub fn sampler_argmax(logits: [f32], n: i64) -> i64 {
-  let mut best_id: i64 = 0
-  let mut best_val: f32 = logits[0]
-  for i in 1..n {
-    if logits[i] > best_val {
-      best_val = logits[i]
-      best_id = i
-    }
-  }
-  return best_id
+  return axm_ffi_argmax_f32(logits, n)
 }
 
 fn apply_repeat_penalty(logits: [f32], vocab_size: i64, history: VecI64, penalty: f32, window: i64) -> void {
@@ -64,13 +56,16 @@ pub fn sample_token(
   probs: [f32],
   idxs: [i64]
 ) -> i64 {
+  if cfg.temperature <= (0.0 as f32) && (cfg.repeat_penalty == (1.0 as f32) || cfg.repeat_penalty <= 0.0) {
+    return axm_ffi_argmax_f32(logits, vocab_size)
+  }
   for i in 0..vocab_size {
     probs[i] = logits[i]
   }
   apply_repeat_penalty(probs, vocab_size, history, cfg.repeat_penalty, cfg.repeat_window)
 
   if cfg.temperature <= (0.0 as f32) {
-    return sampler_argmax(probs, vocab_size)
+    return axm_ffi_argmax_f32(probs, vocab_size)
   }
 
   let inv_t: f32 = (1.0 as f32) / cfg.temperature

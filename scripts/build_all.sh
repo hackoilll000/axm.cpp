@@ -30,7 +30,7 @@ cp -f build/axmcpp build/dist/axmcpp-linux-x86_64
   --emit-c=build/axmcpp_engine.c \
   --link=build/axm_ffi.o \
   --link=build/wgpu_bridge.o \
-  --link=-fopenmp \
+  --link=-lpthread \
   --link=-lm \
   --link=-ldl \
   --out=build/axmcpp_tmp_unused >/dev/null 2>&1 || true
@@ -195,18 +195,18 @@ void axm_capi_engine_free(struct axm_capi_state *st) {
 open("build/axmcpp_engine_lib.c", "w", encoding="utf-8").write(src)
 PY
 
-gcc -std=c11 -O3 -fPIC -fopenmp -DNDEBUG \
+gcc -std=c11 -O3 -fPIC -pthread -DNDEBUG \
   -c build/axmcpp_engine_lib.c -o build/axmcpp_engine_lib.o
-gcc -std=c11 -O3 -fPIC -Wall -Wextra -Werror -DNDEBUG \
+gcc -std=c11 -O3 -fPIC -pthread -Wall -Wextra -Werror -DNDEBUG \
   -c ffi/axm_ffi.c -o build/axm_ffi_pic.o
 gcc -std=c11 -O3 -fPIC -Wall -Wextra -Werror -DNDEBUG \
   -c ffi/wgpu_bridge.c -o build/wgpu_bridge_pic.o
 gcc -std=c11 -O3 -fPIC -Wall -Wextra -Werror -DNDEBUG \
   -c ffi/axmcpp_capi.c -o build/axmcpp_capi_pic.o
 
-gcc -shared -fPIC -fopenmp \
+gcc -shared -fPIC -pthread \
   build/axmcpp_engine_lib.o build/axm_ffi_pic.o build/wgpu_bridge_pic.o build/axmcpp_capi_pic.o \
-  -lm -ldl -o build/libaxmcpp.so
+  -lpthread -lm -ldl -o build/libaxmcpp.so
 ar rcs build/libaxmcpp.a \
   build/axmcpp_engine_lib.o build/axm_ffi_pic.o build/wgpu_bridge_pic.o build/axmcpp_capi_pic.o
 cp -f build/libaxmcpp.so build/dist/libaxmcpp-linux-x86_64.so
