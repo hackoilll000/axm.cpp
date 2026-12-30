@@ -1,0 +1,569 @@
+/// AXM.cpp Phase 2 — 16-Token Paged KV-Cache with Quantized Storage (Pure AXM-LANG)
+/// Supports:
+///   - Fixed physical page size: BLOCK_SIZE = 16 tokens
+///   - Selectable storage: f16 (0), q8_0 (1), fp8 E4M3 (2)
+///   - O(1) free-list allocator, ref_count tracking, and Copy-on-Write (CoW)
+///   - Zero malloc/free during inference (single pre-allocated pool arena)
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/quant.axm"
+
+pub fn kv_block_size() -> i64 { return 16 }
+
+pub fn kv_type_f16() -> i64 { return 0 }
+pub fn kv_type_q8_0() -> i64 { return 1 }
+pub fn kv_type_fp8() -> i64 { return 2 }
+
+pub fn parse_kv_type(s: str) -> i64 {
+  if str_eq(s, "q8_0") || str_eq(s, "Q8_0") { return kv_type_q8_0() }
+  if str_eq(s, "fp8") || str_eq(s, "FP8") || str_eq(s, "e4m3") { return kv_type_fp8() }
+  return kv_type_f16()
+}
+
+pub fn kv_type_name(kv_type: i64) -> str {
+  if kv_type == kv_type_q8_0() { return "q8_0" }
+  if kv_type == kv_type_fp8() { return "fp8" }
+  return "f16"
+}
+
+/// Bytes per single (kv_head, token) vector in the selected KV storage format.
+pub fn kv_head_row_bytes(kv_type: i64, head_dim: i64) -> i64 {
+  if kv_type == kv_type_f16() {
+    return head_dim * 2
+  }
+  if kv_type == kv_type_q8_0() {
+    if (head_dim % 32) == 0 {
+      return (head_dim / 32) * 34
+    }
+    return 2 + head_dim
+  }
+  # fp8 E4M3: 1 byte per element + 2-byte f16 scale per head-token
+  return head_dim + 2
+}
+
+/// Total physical bytes for one 16-token KV page across all layers (both K and V).
+pub fn kv_page_bytes(n_layers: i64, n_kv_heads: i64, head_dim: i64, kv_type: i64) -> i64 {
+  let row_b: i64 = kv_head_row_bytes(kv_type, head_dim)
+  return 2 * n_layers * kv_block_size() * n_kv_heads * row_b
+}
+
+/// Decode one unsigned FP8 E4M3 byte (0..255) to IEEE-754 float32.
+/// E4M3: 1 sign bit, 4 exponent bits (bias=7), 3 mantissa bits (finite only, max 448.0).
+pub fn fp8_e4m3_to_f32_scalar(b: i64) -> f32 {
+  let u: i64 = b & 255
+  let sign: i64 = (u >> 7) & 1
+  let exp: i64 = (u >> 3) & 15
+  let mant: i64 = u & 7
+  let mut val: f32 = 0.0 as f32
+  if exp == 0 {
+    if mant == 0 {
+      val = 0.0 as f32
+    } else {
+      # Subnormal: 2^-6 * (mant / 8) = mant * 2^-9
+      val = (mant as f32) / (512.0 as f32)
+    }
+  } else {
+    # Normal: 2^(exp - 7) * (1 + mant / 8)
+    let mut scale: f32 = 1.0 as f32
+    let e_unbiased: i64 = exp - 7
+    if e_unbiased > 0 {
+      for k in 0..e_unbiased { scale = scale * (2.0 as f32) }
+    } else if e_unbiased < 0 {
+      let neg: i64 = 0 - e_unbiased
+      for k in 0..neg { scale = scale * (0.5 as f32) }
+    }
+    val = scale * ((1.0 as f32) + ((mant as f32) / (8.0 as f32)))
+  }
+  if sign != 0 {
+    return 0.0 as f32 - val
+  }
+  return val
+}
+
+/// Encode float32 (already divided by per-head scale) into FP8 E4M3 byte (0..255).
+/// Clamps magnitude to E4M3 max finite value 448.0 with round-to-nearest-even.
+pub fn f32_to_fp8_e4m3(x: f32) -> i64 {
+  let mut sign: i64 = 0
+  let mut a: f32 = x
+  if a < (0.0 as f32) {
+    sign = 128
+    a = 0.0 as f32 - a
+  }
+  if a == (0.0 as f32) {
+    return sign
+  }
+  # Clamp to max finite E4M3 = 448.0 (0x7E)
+  if a >= (448.0 as f32) {
+    return sign | 126
+  }
+  # Subnormal range: < 2^-6 = 0.015625
+  if a < (0.015625 as f32) {
+    let scaled: f32 = a * (512.0 as f32)
+    let mut m: i64 = (scaled + (0.5 as f32)) as i64
+    if m < 0 { m = 0 }
+    if m > 7 {
+      # Rounds up to smallest normal (exp=1, mant=0)
+      return sign | 8
+    }
+    return sign | m
+  }
+  # Normal range: find exponent e in 1..15 such that 2^(e-7) <= a < 2^(e-6)
+  let bits: u64 = axm_ffi_f32_to_bits(a)
+  let fexp: i64 = ((bits >> 23) & 255) as i64
+  let fmant: i64 = (bits & 8388607) as i64
+  let mut e: i64 = (fexp - 127) + 7
+  if e < 1 { e = 1 }
+  if e > 15 { return sign | 126 }
+  let mut mant: i64 = fmant >> 20
+  let rem: i64 = fmant & 1048575
+  if rem > 524288 || (rem == 524288 && (mant & 1) == 1) {
+    mant = mant + 1
+    if mant >= 8 {
+      mant = 0
+      e = e + 1
+      if e > 15 { return sign | 126 }
+    }
+  }
+  # Avoid NaN pattern (exp=15, mant=7)
+  if e == 15 && mant >= 7 {
+    mant = 6
+  }
+  return sign | (e << 3) | (mant & 7)
+}
+
+/// Global physical KV page pool.
+/// All metadata counters live in heap arrays so mutations persist across value-copy calls.
+/// state[0] = free_top
+/// state[1] = total_blocks
+/// state[2] = cached_count (blocks with in_cache == 1)
+/// state[3] = evictions
+/// state[4] = cow_copies
+/// state[5] = lru_head (oldest cached block, -1 if empty)
+/// state[6] = lru_tail (newest cached block, -1 if empty)
+/// state[7] = prefix_hits
+/// state[8] = prefix_misses
+/// state[9] = oom_flag
+pub struct PagedKvPool {
+  n_layers: i64,
+  n_kv_heads: i64,
+  head_dim: i64,
+  kv_dim: i64,
+  kv_type: i64,
+  row_bytes: i64,
+  tok_bytes: i64,
+  layer_bytes: i64,
+  half_page_bytes: i64,
+  total_blocks: i64,
+  max_ram_bytes: i64,
+
+  pool_k: [u8],
+  pool_v: [u8],
+  fp8_lut: [f32],
+
+  free_stack: [i64],
+  ref_count: [i64],
+  in_cache: [i64],
+  block_hash: [u64],
+  lru_prev: [i64],
+  lru_next: [i64],
+  tok_store: [i64],
+  tok_valid: [i64],
+  state: [i64],
+}
+
+pub fn kv_pool_new(
+  n_layers: i64,
+  n_kv_heads: i64,
+  head_dim: i64,
+  kv_type: i64,
+  max_ram_mb: i64,
+  max_blocks_override: i64
+) -> PagedKvPool {
+  let row_b: i64 = kv_head_row_bytes(kv_type, head_dim)
+  let tok_b: i64 = n_kv_heads * row_b
+  let layer_b: i64 = kv_block_size() * tok_b
+  let half_page_b: i64 = n_layers * layer_b
+  let page_b: i64 = half_page_b * 2
+
+  let mut budget_mb: i64 = max_ram_mb
+  if budget_mb <= 0 { budget_mb = 64 }
+  let budget_bytes: i64 = budget_mb * 1024 * 1024
+
+  let mut total_blocks: i64 = 0
+  if page_b > 0 {
+    total_blocks = budget_bytes / page_b
+  }
+  if max_blocks_override > 0 {
+    total_blocks = max_blocks_override
+  } else {
+    # Cap default pool cleanly so tiny test models stay well inside RAM budget
+    if total_blocks > 4096 { total_blocks = 4096 }
+  }
+  if total_blocks < 4 { total_blocks = 4 }
+
+  let pool_bytes: i64 = total_blocks * half_page_b
+  let free_stack: [i64] = alloc_i64(total_blocks)
+  let ref_count: [i64] = alloc_i64(total_blocks)
+  let in_cache: [i64] = alloc_i64(total_blocks)
+  let block_hash: [u64] = alloc_i64(total_blocks) as [u64]
+  let lru_prev: [i64] = alloc_i64(total_blocks)
+  let lru_next: [i64] = alloc_i64(total_blocks)
+  let tok_store: [i64] = alloc_i64(total_blocks * kv_block_size())
+  let tok_valid: [i64] = alloc_i64(total_blocks)
+  let state_len: i64 = 16
+  let state: [i64] = alloc_i64(state_len)
+
+  # Initialize free-list stack so block 0 pops first
+  for i in 0..total_blocks {
+    free_stack[i] = total_blocks - 1 - i
+    ref_count[i] = 0
+    in_cache[i] = 0
+    block_hash[i] = 0
+    lru_prev[i] = -1
+    lru_next[i] = -1
+    tok_valid[i] = 0
+  }
+  state[0] = total_blocks  # free_top
+  state[1] = total_blocks  # total_blocks
+  state[2] = 0             # cached_count
+  state[3] = 0             # evictions
+  state[4] = 0             # cow_copies
+  state[5] = -1            # lru_head
+  state[6] = -1            # lru_tail
+  state[7] = 0             # prefix_hits
+  state[8] = 0             # prefix_misses
+  state[9] = 0             # oom_flag
+
+  let fp8_lut: [f32] = alloc_f32(256)
+  for b in 0..256 {
+    fp8_lut[b] = fp8_e4m3_to_f32_scalar(b)
+  }
+
+  return PagedKvPool {
+    n_layers: n_layers,
+    n_kv_heads: n_kv_heads,
+    head_dim: head_dim,
+    kv_dim: n_kv_heads * head_dim,
+    kv_type: kv_type,
+    row_bytes: row_b,
+    tok_bytes: tok_b,
+    layer_bytes: layer_b,
+    half_page_bytes: half_page_b,
+    total_blocks: total_blocks,
+    max_ram_bytes: budget_bytes,
+    pool_k: alloc_u8(pool_bytes),
+    pool_v: alloc_u8(pool_bytes),
+    fp8_lut: fp8_lut,
+    free_stack: free_stack,
+    ref_count: ref_count,
+    in_cache: in_cache,
+    block_hash: block_hash,
+    lru_prev: lru_prev,
+    lru_next: lru_next,
+    tok_store: tok_store,
+    tok_valid: tok_valid,
+    state: state,
+  }
+}
+
+pub fn kv_pool_free(pool: PagedKvPool) -> void {
+  free_buf(pool.pool_k)
+  free_buf(pool.pool_v)
+  free_buf(pool.fp8_lut)
+  free_buf(pool.free_stack)
+  free_buf(pool.ref_count)
+  free_buf(pool.in_cache)
+  free_buf(pool.block_hash)
+  free_buf(pool.lru_prev)
+  free_buf(pool.lru_next)
+  free_buf(pool.tok_store)
+  free_buf(pool.tok_valid)
+  free_buf(pool.state)
+}
+
+pub fn kv_pool_free_blocks(pool: PagedKvPool) -> i64 {
+  return pool.state[0]
+}
+
+pub fn kv_pool_total_blocks(pool: PagedKvPool) -> i64 {
+  return pool.state[1]
+}
+
+pub fn kv_pool_cached_evictable(pool: PagedKvPool) -> i64 {
+  let mut cnt: i64 = 0
+  for bid in 0..pool.total_blocks {
+    if pool.in_cache[bid] == 1 && pool.ref_count[bid] == 0 {
+      cnt = cnt + 1
+    }
+  }
+  return cnt
+}
+
+pub fn kv_pool_active_blocks(pool: PagedKvPool) -> i64 {
+  let mut cnt: i64 = 0
+  for bid in 0..pool.total_blocks {
+    if pool.ref_count[bid] > 0 {
+      cnt = cnt + 1
+    }
+  }
+  return cnt
+}
+
+pub fn kv_pool_total_bytes(pool: PagedKvPool) -> i64 {
+  return pool.total_blocks * pool.half_page_bytes * 2
+}
+
+/// Remove a block from the intrusive LRU list (does not touch hash table).
+pub fn kv_lru_remove(pool: PagedKvPool, bid: i64) -> void {
+  let prev: i64 = pool.lru_prev[bid]
+  let next: i64 = pool.lru_next[bid]
+  if prev >= 0 {
+    pool.lru_next[prev] = next
+  } else if pool.state[5] == bid {
+    pool.state[5] = next
+  }
+  if next >= 0 {
+    pool.lru_prev[next] = prev
+  } else if pool.state[6] == bid {
+    pool.state[6] = prev
+  }
+  pool.lru_prev[bid] = -1
+  pool.lru_next[bid] = -1
+}
+
+/// Append a block to the MRU tail of the intrusive LRU list.
+pub fn kv_lru_push_tail(pool: PagedKvPool, bid: i64) -> void {
+  pool.lru_prev[bid] = pool.state[6]
+  pool.lru_next[bid] = -1
+  if pool.state[6] >= 0 {
+    pool.lru_next[pool.state[6]] = bid
+  } else {
+    pool.state[5] = bid
+  }
+  pool.state[6] = bid
+}
+
+pub fn kv_lru_touch(pool: PagedKvPool, bid: i64) -> void {
+  if pool.in_cache[bid] == 0 { return }
+  if pool.state[6] == bid { return }
+  kv_lru_remove(pool, bid)
+  kv_lru_push_tail(pool, bid)
+}
+
+/// Push an unreferenced, uncached physical block back onto the O(1) free-list.
+pub fn kv_push_free(pool: PagedKvPool, bid: i64) -> void {
+  let top: i64 = pool.state[0]
+  if top < pool.total_blocks {
+    pool.free_stack[top] = bid
+    pool.state[0] = top + 1
+  }
+  pool.tok_valid[bid] = 0
+  pool.block_hash[bid] = 0
+}
+
+/// Byte offset inside pool_k / pool_v for (phys_block, layer, tok_in_blk, kv_head).
+pub fn kv_slot_offset(pool: PagedKvPool, bid: i64, layer: i64, tok_in_blk: i64, kv_head: i64) -> i64 {
+  return bid * pool.half_page_bytes + layer * pool.layer_bytes + tok_in_blk * pool.tok_bytes + kv_head * pool.row_bytes
+}
+
+fn write_f16_le_u8(buf: [u8], off: i64, val: f32) -> void {
+  let h: u64 = f32_to_fp16(val)
+  buf[off] = (h & 255) as u8
+  buf[off + 1] = ((h >> 8) & 255) as u8
+}
+
+/// Quantize-on-write for one head vector src[src_off .. src_off + head_dim] into dst[dst_off..].
+pub fn kv_write_head(pool: PagedKvPool, dst: [u8], dst_off: i64, src: [f32], src_off: i64) -> void {
+  let hd: i64 = pool.head_dim
+  if pool.kv_type == kv_type_f16() {
+    for d in 0..hd {
+      write_f16_le_u8(dst, dst_off + d * 2, src[src_off + d])
+    }
+    return
+  }
+  if pool.kv_type == kv_type_q8_0() {
+    if (hd % 32) == 0 {
+      let nb: i64 = hd / 32
+      for b in 0..nb {
+        let bo: i64 = dst_off + b * 34
+        let so: i64 = src_off + b * 32
+        let mut amax: f32 = 0.0 as f32
+        for j in 0..32 {
+          let mut v: f32 = src[so + j]
+          if v < (0.0 as f32) { v = 0.0 as f32 - v }
+          if v > amax { amax = v }
+        }
+        let d: f32 = amax / (127.0 as f32)
+        write_f16_le_u8(dst, bo, d)
+        let d_f16: f32 = read_f16_le(dst, bo)
+        let mut inv: f32 = 0.0 as f32
+        if d_f16 != (0.0 as f32) { inv = (1.0 as f32) / d_f16 }
+        for j in 0..32 {
+          let scaled: f32 = src[so + j] * inv
+          let mut q: i64 = 0
+          if scaled >= (0.0 as f32) {
+            q = (scaled + (0.5 as f32)) as i64
+          } else {
+            q = (scaled - (0.5 as f32)) as i64
+          }
+          if q < -127 { q = -127 }
+          if q > 127 { q = 127 }
+          dst[bo + 2 + j] = (q & 255) as u8
+        }
+      }
+    } else {
+      let mut amax: f32 = 0.0 as f32
+      for d in 0..hd {
+        let mut v: f32 = src[src_off + d]
+        if v < (0.0 as f32) { v = 0.0 as f32 - v }
+        if v > amax { amax = v }
+      }
+      let sc: f32 = amax / (127.0 as f32)
+      write_f16_le_u8(dst, dst_off, sc)
+      let sc_f16: f32 = read_f16_le(dst, dst_off)
+      let mut inv: f32 = 0.0 as f32
+      if sc_f16 != (0.0 as f32) { inv = (1.0 as f32) / sc_f16 }
+      for d in 0..hd {
+        let scaled: f32 = src[src_off + d] * inv
+        let mut q: i64 = 0
+        if scaled >= (0.0 as f32) { q = (scaled + (0.5 as f32)) as i64 }
+        else { q = (scaled - (0.5 as f32)) as i64 }
+        if q < -127 { q = -127 }
+        if q > 127 { q = 127 }
+        dst[dst_off + 2 + d] = (q & 255) as u8
+      }
+    }
+    return
+  }
+  # FP8 E4M3 with per-head f16 scale
+  let mut amax: f32 = 0.0 as f32
+  for d in 0..hd {
+    let mut v: f32 = src[src_off + d]
+    if v < (0.0 as f32) { v = 0.0 as f32 - v }
+    if v > amax { amax = v }
+  }
+  let sc: f32 = amax / (448.0 as f32)
+  write_f16_le_u8(dst, dst_off, sc)
+  let sc_f16: f32 = read_f16_le(dst, dst_off)
+  let mut inv: f32 = 0.0 as f32
+  if sc_f16 != (0.0 as f32) { inv = (1.0 as f32) / sc_f16 }
+  for d in 0..hd {
+    dst[dst_off + 2 + d] = f32_to_fp8_e4m3(src[src_off + d] * inv) as u8
+  }
+}
+
+/// Store K and V vectors for all KV heads at (bid, layer, tok_in_blk).
+pub fn kv_pool_store_kv(pool: PagedKvPool, bid: i64, layer: i64, tok_in_blk: i64, k_vec: [f32], v_vec: [f32]) -> void {
+  for kvh in 0..pool.n_kv_heads {
+    let off: i64 = kv_slot_offset(pool, bid, layer, tok_in_blk, kvh)
+    kv_write_head(pool, pool.pool_k, off, k_vec, kvh * pool.head_dim)
+    kv_write_head(pool, pool.pool_v, off, v_vec, kvh * pool.head_dim)
+  }
+}
+
+/// Copy full physical page contents (all layers + token metadata) for Copy-on-Write.
+pub fn kv_pool_copy_page(pool: PagedKvPool, dst_bid: i64, src_bid: i64) -> void {
+  let n: i64 = pool.half_page_bytes
+  let doff: i64 = dst_bid * n
+  let soff: i64 = src_bid * n
+  for i in 0..n {
+    pool.pool_k[doff + i] = pool.pool_k[soff + i]
+    pool.pool_v[doff + i] = pool.pool_v[soff + i]
+  }
+  let tb_dst: i64 = dst_bid * kv_block_size()
+  let tb_src: i64 = src_bid * kv_block_size()
+  for t in 0..kv_block_size() {
+    pool.tok_store[tb_dst + t] = pool.tok_store[tb_src + t]
+  }
+  pool.tok_valid[dst_bid] = pool.tok_valid[src_bid]
+  pool.state[4] = pool.state[4] + 1
+}
+
+/// Fused dequantize-on-read dot product between Q head vector and stored K head vector.
+@fast
+pub fn kv_dot_head(pool: PagedKvPool, src_buf: [u8], src_off: i64, q_vec: [f32], q_off: i64) -> f32 {
+  let hd: i64 = pool.head_dim
+  if pool.kv_type == kv_type_f16() {
+    let mut acc: f64 = 0.0
+    for d in 0..hd {
+      let kf: f64 = read_f16_le(src_buf, src_off + d * 2) as f64
+      acc = acc + (q_vec[q_off + d] as f64) * kf
+    }
+    return acc as f32
+  }
+  if pool.kv_type == kv_type_q8_0() {
+    let mut acc: f64 = 0.0
+    if (hd % 32) == 0 {
+      let nb: i64 = hd / 32
+      for b in 0..nb {
+        let bo: i64 = src_off + b * 34
+        let qo: i64 = q_off + b * 32
+        let d_sc: f64 = read_f16_le(src_buf, bo) as f64
+        let mut bs: f64 = 0.0
+        for j in 0..32 {
+          let qv: f64 = u8_to_i8_val(src_buf[bo + 2 + j] as i64) as f64
+          bs = bs + (q_vec[qo + j] as f64) * qv
+        }
+        acc = acc + d_sc * bs
+      }
+    } else {
+      let d_sc: f64 = read_f16_le(src_buf, src_off) as f64
+      let mut bs: f64 = 0.0
+      for d in 0..hd {
+        let qv: f64 = u8_to_i8_val(src_buf[src_off + 2 + d] as i64) as f64
+        bs = bs + (q_vec[q_off + d] as f64) * qv
+      }
+      acc = d_sc * bs
+    }
+    return acc as f32
+  }
+  # FP8 E4M3 fused LUT dequant dot
+  let sc: f64 = read_f16_le(src_buf, src_off) as f64
+  let mut bs: f64 = 0.0
+  for d in 0..hd {
+    let b: i64 = src_buf[src_off + 2 + d] as i64
+    bs = bs + (q_vec[q_off + d] as f64) * (pool.fp8_lut[b] as f64)
+  }
+  return (sc * bs) as f32
+}
+
+/// Fused dequantize-on-read weighted accumulate: out[0..hd] += weight * dequant(V).
+@fast
+pub fn kv_accum_head(pool: PagedKvPool, src_buf: [u8], src_off: i64, weight: f32, out_vec: [f32]) -> void {
+  let hd: i64 = pool.head_dim
+  if pool.kv_type == kv_type_f16() {
+    for d in 0..hd {
+      let vf: f32 = read_f16_le(src_buf, src_off + d * 2)
+      out_vec[d] = out_vec[d] + weight * vf
+    }
+    return
+  }
+  if pool.kv_type == kv_type_q8_0() {
+    if (hd % 32) == 0 {
+      let nb: i64 = hd / 32
+      for b in 0..nb {
+        let bo: i64 = src_off + b * 34
+        let oo: i64 = b * 32
+        let w_sc: f32 = weight * read_f16_le(src_buf, bo)
+        for j in 0..32 {
+          let qv: f32 = u8_to_i8_val(src_buf[bo + 2 + j] as i64) as f32
+          out_vec[oo + j] = out_vec[oo + j] + w_sc * qv
+        }
+      }
+    } else {
+      let w_sc: f32 = weight * read_f16_le(src_buf, src_off)
+      for d in 0..hd {
+        let qv: f32 = u8_to_i8_val(src_buf[src_off + 2 + d] as i64) as f32
+        out_vec[d] = out_vec[d] + w_sc * qv
+      }
+    }
+    return
+  }
+  # FP8 E4M3 fused LUT dequant accumulate
+  let w_sc: f32 = weight * read_f16_le(src_buf, src_off)
+  for d in 0..hd {
+    let b: i64 = src_buf[src_off + 2 + d] as i64
+    out_vec[d] = out_vec[d] + w_sc * pool.fp8_lut[b]
+  }
+}

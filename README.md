@@ -10,11 +10,20 @@ Standalone, Apache-2.0 local LLM inference engine written in **AXM-LANG** (`axmc
 - **Multi-Architecture Transformer (`src/tensor.axm`, `src/model.axm`)**: Pre-allocated deterministic arena allocator, zero per-token `malloc`/`free` during decode, auto-dispatch for `llama`, `qwen2`, `qwen3` (QKV bias + QK-Norm), and `gemma`/`gemma2`/`gemma3` (`sqrt(dim)` embedding scaling, `+1.0` RMSNorm offset, GeGLU, softcapping, post-norms, tied embeddings), plus contiguous F32/F16 KV cache.
 - **Deterministic Sampler & CLI (`src/sampler.axm`, `src/main.axm`)**: Greedy, Temperature, Top-K, Top-P, Min-P, Repetition Penalty, SplitMix64 `--seed`, streaming `run`, interactive multi-turn `chat`, and `info`.
 
+## Phase 2 Capabilities
+
+- **16-Token Paged KV-Cache (`src/kv_paged.axm`)**: Fixed `BLOCK_SIZE = 16` physical page pool sized from `--max-ram-mb` (or `--max-blocks`), O(1) free-list allocator, per-sequence `block_table`, `ref_count` sharing, and Copy-on-Write (CoW).
+- **Automatic Prefix Caching (`src/prefix_cache.axm`)**: Chained 64-bit `XXH64` content hashes across completed 16-token blocks with exact 16-token collision verification, LRU eviction of `ref_count == 0` pages only, and hit/miss/reuse stats.
+- **Quantized KV-Cache (`--kv-type f16|q8_0|fp8`)**: Selectable `f16` (2 B/elem), `q8_0` (per-32 `f16` scale + 32×`i8`), and `fp8` E4M3 (1 B/elem + per-head `f16` scale) with quantize-on-write and fused dequantize-on-read.
+- **Tiled FlashAttention (`src/flash_attn.axm`)**: `Bc = 16` tiling directly over physical KV pages with online running-max softmax, GQA, softcapping, and sliding-window masking.
+- **Continuous Batching Scheduler (`src/scheduler.axm`, `src/main.axm`)**: `axmcpp batch` serving up to 32 concurrent agents with single shared-prefix prefill, batched quantized matmuls, and dynamic slot release.
+
 ## Build & Verify
 
 ```bash
 bash scripts/build.sh
 bash tests/run_tests.sh
+bash tests/test_phase2.sh
 ```
 
 ## License

@@ -1,0 +1,759 @@
+/// AXM.cpp Phase 2 — Continuous Batching Scheduler & Paged Forward Engine (Pure AXM-LANG)
+/// Supports up to 32 concurrent sequences sharing a 16-token Paged KV-Cache with
+/// automatic XXH64 prefix caching, CoW, f16/q8_0/fp8 KV, and Tiled FlashAttention.
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/quant.axm"
+import "src/gguf.axm"
+import "src/tokenizer.axm"
+import "src/tensor.axm"
+import "src/model.axm"
+import "src/sampler.axm"
+import "src/kv_paged.axm"
+import "src/prefix_cache.axm"
+import "src/flash_attn.axm"
+
+fn matmat_tensor_batch(out_batch: [f32], g: GgufModel, tidx: i64, x_batch: [f32], n_batch: i64) -> void {
+  let off: i64 = gguf_tensor_abs_offset(g, tidx)
+  let gtype: i64 = gguf_tensor_type(g, tidx)
+  let cols: i64 = gguf_tensor_ne0(g, tidx)
+  let rows: i64 = gguf_tensor_ne1(g, tidx)
+  matmat_quant_batch(out_batch, g.data, off, gtype, rows, cols, x_batch, n_batch)
+}
+
+fn add_bias_batch_slot(out_batch: [f32], out_base: i64, g: GgufModel, tidx: i64, n: i64) -> void {
+  if tidx < 0 { return }
+  let off: i64 = gguf_tensor_abs_offset(g, tidx)
+  let gtype: i64 = gguf_tensor_type(g, tidx)
+  if gtype == 0 {
+    for i in 0..n {
+      out_batch[out_base + i] = out_batch[out_base + i] + read_f32_le(g.data, off + i * 4)
+    }
+    return
+  }
+  if gtype == 1 {
+    for i in 0..n {
+      out_batch[out_base + i] = out_batch[out_base + i] + read_f16_le(g.data, off + i * 2)
+    }
+    return
+  }
+  let tmp: [f32] = alloc_f32(n)
+  dequant_row(g.data, off, gtype, tmp, n)
+  for i in 0..n {
+    out_batch[out_base + i] = out_batch[out_base + i] + tmp[i]
+  }
+  free_buf(tmp)
+}
+
+fn rmsnorm_slice_quant(
+  out_buf: [f32],
+  out_off: i64,
+  x_buf: [f32],
+  x_off: i64,
+  w_buf: [u8],
+  w_off: i64,
+  w_tid: i64,
+  n: i64,
+  eps: f32,
+  weight_offset: f32
+) -> void {
+  let mut ss: f64 = 0.0
+  for i in 0..n {
+    let v: f64 = x_buf[x_off + i] as f64
+    ss = ss + v * v
+  }
+  let inv_rms: f64 = 1.0 / sqrt(ss / (n as f64) + (eps as f64))
+  if w_tid == 0 {
+    for i in 0..n {
+      let w: f64 = (read_f32_le(w_buf, w_off + i * 4) + weight_offset) as f64
+      out_buf[out_off + i] = ((x_buf[x_off + i] as f64) * inv_rms * w) as f32
+    }
+    return
+  }
+  if w_tid == 1 {
+    for i in 0..n {
+      let w: f64 = (read_f16_le(w_buf, w_off + i * 2) + weight_offset) as f64
+      out_buf[out_off + i] = ((x_buf[x_off + i] as f64) * inv_rms * w) as f32
+    }
+    return
+  }
+  let tmp: [f32] = alloc_f32(n)
+  dequant_row(w_buf, w_off, w_tid, tmp, n)
+  for i in 0..n {
+    out_buf[out_off + i] = ((x_buf[x_off + i] as f64) * inv_rms * ((tmp[i] + weight_offset) as f64)) as f32
+  }
+  free_buf(tmp)
+}
+
+fn rope_apply_offset(x_buf: [f32], x_off: i64, n_heads: i64, head_dim: i64, rope_dim: i64, pos: i64, freq_base: f32, neox_mode: bool) -> void {
+  let half: i64 = rope_dim / 2
+  let fpos: f32 = pos as f32
+  for h in 0..n_heads {
+    let base: i64 = x_off + h * head_dim
+    for i in 0..half {
+      let exp_val: f32 = ((2 * i) as f32) / (rope_dim as f32)
+      let freq: f32 = 1.0 / axm_ffi_powf(freq_base, exp_val)
+      let angle: f32 = fpos * freq
+      let c: f32 = axm_ffi_cosf(angle)
+      let s: f32 = axm_ffi_sinf(angle)
+      if neox_mode {
+        let x0: f32 = x_buf[base + i]
+        let x1: f32 = x_buf[base + i + half]
+        x_buf[base + i] = x0 * c - x1 * s
+        x_buf[base + i + half] = x0 * s + x1 * c
+      } else {
+        let x0: f32 = x_buf[base + 2 * i]
+        let x1: f32 = x_buf[base + 2 * i + 1]
+        x_buf[base + 2 * i] = x0 * c - x1 * s
+        x_buf[base + 2 * i + 1] = x0 * s + x1 * c
+      }
+    }
+  }
+}
+
+/// Pre-allocated batched workspace for stepping `n_batch` sequences simultaneously.
+pub struct BatchWorkspace {
+  max_batch: i64,
+  dim: i64,
+  q_dim: i64,
+  kv_dim: i64,
+  hidden_dim: i64,
+  vocab_size: i64,
+  x: [f32],
+  xb: [f32],
+  xb2: [f32],
+  q: [f32],
+  k: [f32],
+  v: [f32],
+  hb: [f32],
+  hb2: [f32],
+  logits: [f32],
+  k_tmp: [f32],
+  v_tmp: [f32],
+  q_tmp: [f32],
+  o_tmp: [f32],
+  tile_scores: [f32],
+  o_acc: [f32],
+  probs: [f32],
+  idxs: [i64],
+}
+
+pub fn batch_ws_new(m: TransformerModel, max_batch: i64) -> BatchWorkspace {
+  let mut mb: i64 = max_batch
+  if mb < 1 { mb = 1 }
+  let mut xb_stride: i64 = m.dim
+  if m.q_dim > xb_stride { xb_stride = m.q_dim }
+  return BatchWorkspace {
+    max_batch: mb,
+    dim: xb_stride,
+    q_dim: m.q_dim,
+    kv_dim: m.kv_dim,
+    hidden_dim: m.hidden_dim,
+    vocab_size: m.vocab_size,
+    x: alloc_f32(mb * m.dim),
+    xb: alloc_f32(mb * xb_stride),
+    xb2: alloc_f32(mb * xb_stride),
+    q: alloc_f32(mb * m.q_dim),
+    k: alloc_f32(mb * m.kv_dim),
+    v: alloc_f32(mb * m.kv_dim),
+    hb: alloc_f32(mb * m.hidden_dim),
+    hb2: alloc_f32(mb * m.hidden_dim),
+    logits: alloc_f32(mb * m.vocab_size),
+    k_tmp: alloc_f32(m.kv_dim),
+    v_tmp: alloc_f32(m.kv_dim),
+    q_tmp: alloc_f32(m.q_dim),
+    o_tmp: alloc_f32(m.q_dim),
+    tile_scores: alloc_f32(16),
+    o_acc: alloc_f32(m.head_dim),
+    probs: alloc_f32(m.vocab_size),
+    idxs: alloc_i64(m.vocab_size),
+  }
+}
+
+pub fn batch_ws_free(ws: BatchWorkspace) -> void {
+  free_buf(ws.x)
+  free_buf(ws.xb)
+  free_buf(ws.xb2)
+  free_buf(ws.q)
+  free_buf(ws.k)
+  free_buf(ws.v)
+  free_buf(ws.hb)
+  free_buf(ws.hb2)
+  free_buf(ws.logits)
+  free_buf(ws.k_tmp)
+  free_buf(ws.v_tmp)
+  free_buf(ws.q_tmp)
+  free_buf(ws.o_tmp)
+  free_buf(ws.tile_scores)
+  free_buf(ws.o_acc)
+  free_buf(ws.probs)
+  free_buf(ws.idxs)
+}
+
+/// Forward one step for `n_act` active sequences simultaneously using Paged KV + Tiled FlashAttention.
+/// Weight rows are loaded once and reused across all `n_act` sequences.
+pub fn batch_forward_step(
+  m: TransformerModel,
+  g: GgufModel,
+  pool: PagedKvPool,
+  pc: PrefixCache,
+  ws: BatchWorkspace,
+  n_act: i64,
+  tok_ids: [i64],
+  positions: [i64],
+  block_tables: [i64],
+  table_stride: i64,
+  slot_indices: [i64],
+  write_bids: [i64]
+) -> bool {
+  if n_act <= 0 { return true }
+  let dim: i64 = m.dim
+  let hd: i64 = m.hidden_dim
+
+  # 0. Allocate / CoW writable physical KV page for each sequence's current pos
+  for a in 0..n_act {
+    let sidx: i64 = slot_indices[a]
+    let pos: i64 = positions[a]
+    let log_blk: i64 = pos / 16
+    let bid: i64 = kv_ensure_writable_block(pool, pc, block_tables, sidx * table_stride, log_blk)
+    if bid < 0 {
+      sys_eprintln("error: paged KV pool exhausted (all blocks actively referenced)")
+      return false
+    }
+    write_bids[a] = bid
+  }
+
+  # 1. Token embeddings (+ optional Gemma sqrt(dim) scaling)
+  let embd_tid: i64 = gguf_tensor_type(g, m.t_embd)
+  let embd_rb: i64 = quant_row_bytes(embd_tid, dim)
+  let embd_base: i64 = gguf_tensor_abs_offset(g, m.t_embd)
+  for a in 0..n_act {
+    dequant_row(g.data, embd_base + tok_ids[a] * embd_rb, embd_tid, ws.o_tmp, dim)
+    let dst_off: i64 = a * dim
+    for d in 0..dim {
+      ws.x[dst_off + d] = ws.o_tmp[d] * m.embed_scale
+    }
+  }
+
+  # 2. Transformer layers with batched matmuls & Tiled FlashAttention over 16-token KV pages
+  for l in 0..m.n_layers {
+    let an_idx: i64 = vec_i64_get(m.l_attn_norm, l)
+    let an_off: i64 = gguf_tensor_abs_offset(g, an_idx)
+    let an_tid: i64 = gguf_tensor_type(g, an_idx)
+    for a in 0..n_act {
+      rmsnorm_slice_quant(ws.xb, a * dim, ws.x, a * dim, g.data, an_off, an_tid, dim, m.rms_eps, m.norm_offset)
+    }
+
+    matmat_tensor_batch(ws.q, g, vec_i64_get(m.l_wq, l), ws.xb, n_act)
+    matmat_tensor_batch(ws.k, g, vec_i64_get(m.l_wk, l), ws.xb, n_act)
+    matmat_tensor_batch(ws.v, g, vec_i64_get(m.l_wv, l), ws.xb, n_act)
+
+    let bq_idx: i64 = vec_i64_get(m.l_bq, l)
+    let bk_idx: i64 = vec_i64_get(m.l_bk, l)
+    let bv_idx: i64 = vec_i64_get(m.l_bv, l)
+    let qn_idx: i64 = vec_i64_get(m.l_q_norm, l)
+    let kn_idx: i64 = vec_i64_get(m.l_k_norm, l)
+
+    for a in 0..n_act {
+      add_bias_batch_slot(ws.q, a * m.q_dim, g, bq_idx, m.q_dim)
+      add_bias_batch_slot(ws.k, a * m.kv_dim, g, bk_idx, m.kv_dim)
+      add_bias_batch_slot(ws.v, a * m.kv_dim, g, bv_idx, m.kv_dim)
+
+      if qn_idx >= 0 {
+        let qn_off: i64 = gguf_tensor_abs_offset(g, qn_idx)
+        let qn_tid: i64 = gguf_tensor_type(g, qn_idx)
+        for h in 0..m.n_heads {
+          rmsnorm_head_inplace(ws.q, a * m.q_dim + h * m.head_dim, g.data, qn_off, qn_tid, m.head_dim, m.rms_eps, m.norm_offset)
+        }
+      }
+      if kn_idx >= 0 {
+        let kn_off: i64 = gguf_tensor_abs_offset(g, kn_idx)
+        let kn_tid: i64 = gguf_tensor_type(g, kn_idx)
+        for h in 0..m.n_kv_heads {
+          rmsnorm_head_inplace(ws.k, a * m.kv_dim + h * m.head_dim, g.data, kn_off, kn_tid, m.head_dim, m.rms_eps, m.norm_offset)
+        }
+      }
+
+      let pos: i64 = positions[a]
+      rope_apply_offset(ws.q, a * m.q_dim, m.n_heads, m.head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
+      rope_apply_offset(ws.k, a * m.kv_dim, m.n_kv_heads, m.head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
+
+      # Quantize-on-write K/V directly into physical 16-token KV page
+      for d in 0..m.kv_dim {
+        ws.k_tmp[d] = ws.k[a * m.kv_dim + d]
+        ws.v_tmp[d] = ws.v[a * m.kv_dim + d]
+      }
+      kv_pool_store_kv(pool, write_bids[a], l, pos % 16, ws.k_tmp, ws.v_tmp)
+
+      # Tiled FlashAttention over physical 16-token KV pages (Bc = 16)
+      for d in 0..m.q_dim {
+        ws.q_tmp[d] = ws.q[a * m.q_dim + d]
+      }
+      let sidx: i64 = slot_indices[a]
+      flash_attn_all_heads(
+        pool, block_tables, sidx * table_stride, l, pos + 1,
+        m.n_heads, m.n_kv_heads, ws.q_tmp, ws.o_tmp,
+        m.attn_softcap, 0, ws.tile_scores, ws.o_acc
+      )
+      for d in 0..m.q_dim {
+        ws.xb[a * m.q_dim + d] = ws.o_tmp[d]
+      }
+    }
+
+    matmat_tensor_batch(ws.xb2, g, vec_i64_get(m.l_wo, l), ws.xb, n_act)
+    let pan_idx: i64 = vec_i64_get(m.l_post_attn_norm, l)
+    for a in 0..n_act {
+      if pan_idx >= 0 {
+        rmsnorm_slice_quant(ws.xb, a * dim, ws.xb2, a * dim, g.data, gguf_tensor_abs_offset(g, pan_idx), gguf_tensor_type(g, pan_idx), dim, m.rms_eps, m.norm_offset)
+        for d in 0..dim { ws.x[a * dim + d] = ws.x[a * dim + d] + ws.xb[a * dim + d] }
+      } else {
+        for d in 0..dim { ws.x[a * dim + d] = ws.x[a * dim + d] + ws.xb2[a * dim + d] }
+      }
+    }
+
+    # FFN RMSNorm + batched Gate/Up + SwiGLU/GeGLU + batched Down
+    let fn_idx: i64 = vec_i64_get(m.l_ffn_norm, l)
+    let fn_off: i64 = gguf_tensor_abs_offset(g, fn_idx)
+    let fn_tid: i64 = gguf_tensor_type(g, fn_idx)
+    for a in 0..n_act {
+      rmsnorm_slice_quant(ws.xb, a * dim, ws.x, a * dim, g.data, fn_off, fn_tid, dim, m.rms_eps, m.norm_offset)
+    }
+
+    matmat_tensor_batch(ws.hb, g, vec_i64_get(m.l_wgate, l), ws.xb, n_act)
+    matmat_tensor_batch(ws.hb2, g, vec_i64_get(m.l_wup, l), ws.xb, n_act)
+
+    let total_hb: i64 = n_act * hd
+    if m.use_geglu {
+      geglu(ws.hb, ws.hb, ws.hb2, total_hb)
+    } else {
+      swiglu(ws.hb, ws.hb, ws.hb2, total_hb)
+    }
+
+    matmat_tensor_batch(ws.xb2, g, vec_i64_get(m.l_wdown, l), ws.hb, n_act)
+    let pfn_idx: i64 = vec_i64_get(m.l_post_ffw_norm, l)
+    for a in 0..n_act {
+      if pfn_idx >= 0 {
+        rmsnorm_slice_quant(ws.xb, a * dim, ws.xb2, a * dim, g.data, gguf_tensor_abs_offset(g, pfn_idx), gguf_tensor_type(g, pfn_idx), dim, m.rms_eps, m.norm_offset)
+        for d in 0..dim { ws.x[a * dim + d] = ws.x[a * dim + d] + ws.xb[a * dim + d] }
+      } else {
+        for d in 0..dim { ws.x[a * dim + d] = ws.x[a * dim + d] + ws.xb2[a * dim + d] }
+      }
+    }
+  }
+
+  # 3. Final RMSNorm & batched LM head logits projection
+  let on_off: i64 = gguf_tensor_abs_offset(g, m.t_out_norm)
+  let on_tid: i64 = gguf_tensor_type(g, m.t_out_norm)
+  for a in 0..n_act {
+    rmsnorm_slice_quant(ws.xb, a * dim, ws.x, a * dim, g.data, on_off, on_tid, dim, m.rms_eps, m.norm_offset)
+  }
+  matmat_tensor_batch(ws.logits, g, m.t_output, ws.xb, n_act)
+
+  if m.final_softcap > (0.0 as f32) {
+    let total_l: i64 = n_act * m.vocab_size
+    for i in 0..total_l {
+      ws.logits[i] = axm_ffi_tanhf(ws.logits[i] / m.final_softcap) * m.final_softcap
+    }
+  }
+  return true
+}
+
+/// Run a single sequence through the Paged KV + Prefix Cache + FlashAttention engine
+/// (used by `axmcpp run --kv-type ...` and for parity verification).
+pub fn run_paged_single(
+  m: TransformerModel,
+  g: GgufModel,
+  tk: Tokenizer,
+  pool: PagedKvPool,
+  pc: PrefixCache,
+  ws: BatchWorkspace,
+  prompt_ids: VecI64,
+  max_tokens: i64,
+  scfg: SamplerConfig,
+  seed: u64,
+  use_prefix_cache: bool,
+  print_ids: bool,
+  dump_logits_path: str
+) -> i32 {
+  let n_prompt: i64 = vec_i64_len(prompt_ids)
+  let table_stride: i64 = (m.ctx_size + 15) / 16
+  let block_tables: [i64] = alloc_i64(table_stride)
+  for i in 0..table_stride { block_tables[i] = -1 }
+  let seq_toks: [i64] = alloc_i64(m.ctx_size + 4)
+  for i in 0..n_prompt { seq_toks[i] = vec_i64_get(prompt_ids, i) }
+
+  let step_tok: [i64] = alloc_i64(1)
+  let step_pos: [i64] = alloc_i64(1)
+  let step_slot: [i64] = alloc_i64(1)
+  let step_wb: [i64] = alloc_i64(1)
+  step_slot[0] = 0
+
+  let mut start_pos: i64 = 0
+  if use_prefix_cache {
+    start_pos = prefix_match_and_attach(pc, pool, block_tables, 0, seq_toks, n_prompt)
+  }
+
+  let mut parent_h: u64 = 0
+  let n_cached_blk: i64 = start_pos / 16
+  for bi in 0..n_cached_blk {
+    parent_h = prefix_hash_block(parent_h, seq_toks, bi * 16)
+  }
+
+  let history: VecI64 = vec_i64_new()
+  for i in 0..n_prompt { vec_i64_push(history, seq_toks[i]) }
+
+  for pos in start_pos..n_prompt {
+    step_tok[0] = seq_toks[pos]
+    step_pos[0] = pos
+    if !batch_forward_step(m, g, pool, pc, ws, 1, step_tok, step_pos, block_tables, table_stride, step_slot, step_wb) {
+      kv_release_seq(pool, block_tables, 0, table_stride)
+      free_buf(step_tok)
+      free_buf(step_pos)
+      free_buf(step_slot)
+      free_buf(step_wb)
+      free_buf(seq_toks)
+      free_buf(block_tables)
+      vec_i64_free(history)
+      return 1
+    }
+    if use_prefix_cache && (pos % 16) == 15 {
+      parent_h = prefix_commit_completed_block(pc, pool, step_wb[0], parent_h, seq_toks, pos - 15)
+    }
+  }
+
+  if !str_eq(dump_logits_path, "") {
+    axm_ffi_write_f32_file(dump_logits_path, ws.logits, m.vocab_size)
+  }
+
+  let seed_box: [u64] = alloc_i64(1) as [u64]
+  seed_box[0] = seed
+  if seed_box[0] == 0 { seed_box[0] = 0x9E3779B97F4A7C15 }
+  let gen_ids: VecI64 = vec_i64_new()
+  let mut pending_utf8: VecI64 = vec_i64_new()
+  let mut cur_pos: i64 = n_prompt
+
+  for step in 0..max_tokens {
+    let nxt: i64 = sample_token(ws.logits, m.vocab_size, scfg, seed_box, history, ws.probs, ws.idxs)
+    vec_i64_push(gen_ids, nxt)
+    vec_i64_push(history, nxt)
+    if tok_is_stop_token(tk, nxt) { break }
+    if !print_ids {
+      pending_utf8 = tok_stream_emit(tk, nxt, pending_utf8)
+    }
+    if cur_pos >= m.ctx_size { break }
+    seq_toks[cur_pos] = nxt
+    if step + 1 < max_tokens {
+      step_tok[0] = nxt
+      step_pos[0] = cur_pos
+      if !batch_forward_step(m, g, pool, pc, ws, 1, step_tok, step_pos, block_tables, table_stride, step_slot, step_wb) {
+        break
+      }
+      if use_prefix_cache && (cur_pos % 16) == 15 {
+        parent_h = prefix_commit_completed_block(pc, pool, step_wb[0], parent_h, seq_toks, cur_pos - 15)
+      }
+      cur_pos = cur_pos + 1
+    }
+  }
+
+  if print_ids {
+    let id_sb: StrBuf = strbuf_with_capacity(vec_i64_len(gen_ids) * 8 + 8)
+    let glen: i64 = vec_i64_len(gen_ids)
+    for i in 0..glen {
+      if i > 0 { strbuf_push(id_sb, ",") }
+      strbuf_push_i64(id_sb, vec_i64_get(gen_ids, i))
+    }
+    let out_ids: str = strbuf_finish(id_sb)
+    strbuf_free(id_sb)
+    io.print("GEN_IDS:{out_ids}")
+  } else {
+    tok_stream_flush(pending_utf8)
+    axm_ffi_stdout_byte(10)
+    axm_ffi_stdout_flush()
+  }
+
+  kv_release_seq(pool, block_tables, 0, table_stride)
+  free_buf(seed_box)
+  vec_i64_free(gen_ids)
+  vec_i64_free(pending_utf8)
+  vec_i64_free(history)
+  free_buf(step_tok)
+  free_buf(step_pos)
+  free_buf(step_slot)
+  free_buf(step_wb)
+  free_buf(seq_toks)
+  free_buf(block_tables)
+  return 0
+}
+
+/// Slot-based Continuous Batching Scheduler for up to 32 concurrent agents.
+/// Prefills shared system prefix ONCE into the prefix cache, then steps all active
+/// agents in batched matmuls with dynamic slot recycling and page ref_count release.
+pub fn run_continuous_batch(
+  m: TransformerModel,
+  g: GgufModel,
+  tk: Tokenizer,
+  pool: PagedKvPool,
+  pc: PrefixCache,
+  system_prompt: str,
+  user_prompts: VecStr,
+  max_agents: i64,
+  max_tokens: i64,
+  scfg: SamplerConfig,
+  seed: u64,
+  add_bos: bool,
+  use_prefix_cache: bool,
+  print_ids: bool
+) -> i32 {
+  let n_total: i64 = vec_str_len(user_prompts)
+  if n_total <= 0 {
+    sys_eprintln("error: no prompts supplied for batch")
+    return 1
+  }
+  let mut n_slots: i64 = max_agents
+  if n_slots < 1 { n_slots = 1 }
+  if n_slots > 32 { n_slots = 32 }
+  if n_slots > n_total { n_slots = n_total }
+
+  let ws: BatchWorkspace = batch_ws_new(m, n_slots)
+  let table_stride: i64 = (m.ctx_size + 15) / 16
+  let block_tables: [i64] = alloc_i64(n_slots * table_stride)
+  for i in 0..(n_slots * table_stride) { block_tables[i] = -1 }
+
+  let seq_stride: i64 = m.ctx_size + 4
+  let slot_tokens: [i64] = alloc_i64(n_slots * seq_stride)
+  let slot_active: [i64] = alloc_i64(n_slots)
+  let slot_req_id: [i64] = alloc_i64(n_slots)
+  let slot_prompt_len: [i64] = alloc_i64(n_slots)
+  let slot_pos: [i64] = alloc_i64(n_slots)
+  let slot_gen_cnt: [i64] = alloc_i64(n_slots)
+  let slot_parent_h: [u64] = alloc_i64(n_slots) as [u64]
+  let slot_seed: [u64] = alloc_i64(n_slots) as [u64]
+  let slot_decoding: [i64] = alloc_i64(n_slots)
+
+  let out_texts: VecStr = vec_str_new()
+  for i in 0..n_total { vec_str_push(out_texts, "") }
+
+  let out_gen_ids: [i64] = alloc_i64(n_total * (max_tokens + 1))
+  let out_gen_lens: [i64] = alloc_i64(n_total)
+
+  # Optional: prefill shared system prompt ONCE to populate prefix cache before agents start
+  if use_prefix_cache && !str_eq(system_prompt, "") {
+    let sys_ids: VecI64 = vec_i64_new()
+    tok_encode(tk, system_prompt, add_bos, sys_ids)
+    let sys_len: i64 = vec_i64_len(sys_ids)
+    let n_sys_full: i64 = sys_len / 16
+    if n_sys_full > 0 {
+      let sys_bt: [i64] = alloc_i64(table_stride)
+      for i in 0..table_stride { sys_bt[i] = -1 }
+      let sys_toks: [i64] = alloc_i64(sys_len + 4)
+      for i in 0..sys_len { sys_toks[i] = vec_i64_get(sys_ids, i) }
+      let s_tok: [i64] = alloc_i64(1)
+      let s_pos: [i64] = alloc_i64(1)
+      let s_idx: [i64] = alloc_i64(1)
+      let s_wb: [i64] = alloc_i64(1)
+      s_idx[0] = 0
+      let mut ph: u64 = 0
+      for pos in 0..(n_sys_full * 16) {
+        s_tok[0] = sys_toks[pos]
+        s_pos[0] = pos
+        if !batch_forward_step(m, g, pool, pc, ws, 1, s_tok, s_pos, sys_bt, table_stride, s_idx, s_wb) {
+          kv_release_seq(pool, sys_bt, 0, table_stride)
+          free_buf(s_tok)
+          free_buf(s_pos)
+          free_buf(s_idx)
+          free_buf(s_wb)
+          free_buf(sys_toks)
+          free_buf(sys_bt)
+          vec_i64_free(sys_ids)
+          batch_ws_free(ws)
+          return 1
+        }
+        if (pos % 16) == 15 {
+          ph = prefix_commit_completed_block(pc, pool, s_wb[0], ph, sys_toks, pos - 15)
+        }
+      }
+      kv_release_seq(pool, sys_bt, 0, table_stride)
+      free_buf(s_tok)
+      free_buf(s_pos)
+      free_buf(s_idx)
+      free_buf(s_wb)
+      free_buf(sys_toks)
+      free_buf(sys_bt)
+    }
+    vec_i64_free(sys_ids)
+  }
+
+  let step_toks: [i64] = alloc_i64(n_slots)
+  let step_poss: [i64] = alloc_i64(n_slots)
+  let step_sidxs: [i64] = alloc_i64(n_slots)
+  let step_wbs: [i64] = alloc_i64(n_slots)
+  let one_seed: [u64] = alloc_i64(1) as [u64]
+  let one_logits: [f32] = alloc_f32(m.vocab_size)
+
+  let mut next_req: i64 = 0
+  let mut completed: i64 = 0
+
+  while completed < n_total {
+    # Admit waiting requests into free slots
+    for s in 0..n_slots {
+      if slot_active[s] == 0 && next_req < n_total {
+        let up: str = vec_str_get(user_prompts, next_req)
+        let full_p: str = str_concat(system_prompt, up)
+        let pids: VecI64 = vec_i64_new()
+        tok_encode(tk, full_p, add_bos, pids)
+        let mut plen: i64 = vec_i64_len(pids)
+        if plen <= 0 {
+          if tk.bos_id >= 0 { vec_i64_push(pids, tk.bos_id) } else { vec_i64_push(pids, 0) }
+          plen = 1
+        }
+        if plen >= m.ctx_size { plen = m.ctx_size - 1 }
+        let sb: i64 = s * seq_stride
+        for k in 0..plen { slot_tokens[sb + k] = vec_i64_get(pids, k) }
+        vec_i64_free(pids)
+
+        # Copy prompt slice for prefix lookup (table_base = s * table_stride)
+        let tmp_p: [i64] = alloc_i64(plen)
+        for k in 0..plen { tmp_p[k] = slot_tokens[sb + k] }
+        let mut matched: i64 = 0
+        if use_prefix_cache {
+          matched = prefix_match_and_attach(pc, pool, block_tables, s * table_stride, tmp_p, plen)
+        }
+        let mut ph: u64 = 0
+        let n_cb: i64 = matched / 16
+        for bi in 0..n_cb {
+          ph = prefix_hash_block(ph, tmp_p, bi * 16)
+        }
+        free_buf(tmp_p)
+
+        slot_active[s] = 1
+        slot_req_id[s] = next_req
+        slot_prompt_len[s] = plen
+        slot_pos[s] = matched
+        slot_gen_cnt[s] = 0
+        slot_parent_h[s] = ph
+        slot_seed[s] = seed +% (next_req as u64)
+        if slot_seed[s] == 0 { slot_seed[s] = 0x9E3779B97F4A7C15 }
+        slot_decoding[s] = 0
+        next_req = next_req + 1
+      }
+    }
+
+    # Gather all active slots for one continuous batched forward step
+    let mut n_act: i64 = 0
+    for s in 0..n_slots {
+      if slot_active[s] == 1 {
+        let p: i64 = slot_pos[s]
+        step_toks[n_act] = slot_tokens[s * seq_stride + p]
+        step_poss[n_act] = p
+        step_sidxs[n_act] = s
+        n_act = n_act + 1
+      }
+    }
+    if n_act == 0 { break }
+
+    if !batch_forward_step(m, g, pool, pc, ws, n_act, step_toks, step_poss, block_tables, table_stride, step_sidxs, step_wbs) {
+      for s in 0..n_slots {
+        if slot_active[s] == 1 {
+          kv_release_seq(pool, block_tables, s * table_stride, table_stride)
+        }
+      }
+      break
+    }
+
+    # Commit newly completed 16-token blocks, advance positions, sample ready decode tokens
+    for a in 0..n_act {
+      let s: i64 = step_sidxs[a]
+      let pos: i64 = step_poss[a]
+      let sb: i64 = s * seq_stride
+
+      if use_prefix_cache && (pos % 16) == 15 {
+        let tmp_b: [i64] = alloc_i64(16)
+        for k in 0..16 { tmp_b[k] = slot_tokens[sb + pos - 15 + k] }
+        slot_parent_h[s] = prefix_commit_completed_block(pc, pool, step_wbs[a], slot_parent_h[s], tmp_b, 0)
+        free_buf(tmp_b)
+      }
+
+      let next_pos: i64 = pos + 1
+      slot_pos[s] = next_pos
+
+      # If prompt prefill finished at this position, sample next token!
+      if next_pos >= slot_prompt_len[s] {
+        let req_id: i64 = slot_req_id[s]
+        let l_base: i64 = a * m.vocab_size
+        for vi in 0..m.vocab_size { one_logits[vi] = ws.logits[l_base + vi] }
+        let hist: VecI64 = vec_i64_new()
+        for k in 0..next_pos { vec_i64_push(hist, slot_tokens[sb + k]) }
+        one_seed[0] = slot_seed[s]
+        let nxt: i64 = sample_token(one_logits, m.vocab_size, scfg, one_seed, hist, ws.probs, ws.idxs)
+        slot_seed[s] = one_seed[0]
+        vec_i64_free(hist)
+
+        let gc: i64 = slot_gen_cnt[s]
+        out_gen_ids[req_id * (max_tokens + 1) + gc] = nxt
+        out_gen_lens[req_id] = gc + 1
+        slot_gen_cnt[s] = gc + 1
+        slot_decoding[s] = 1
+
+        let mut done: bool = false
+        if tok_is_stop_token(tk, nxt) { done = true }
+        if gc + 1 >= max_tokens { done = true }
+        if next_pos >= m.ctx_size { done = true }
+
+        if done {
+          kv_release_seq(pool, block_tables, s * table_stride, table_stride)
+          slot_active[s] = 0
+          completed = completed + 1
+        } else {
+          slot_tokens[sb + next_pos] = nxt
+        }
+      }
+    }
+  }
+
+  # Print clean deterministic per-agent output
+  for r in 0..n_total {
+    let glen: i64 = out_gen_lens[r]
+    if print_ids {
+      let id_sb: StrBuf = strbuf_with_capacity(glen * 8 + 8)
+      for i in 0..glen {
+        if i > 0 { strbuf_push(id_sb, ",") }
+        strbuf_push_i64(id_sb, out_gen_ids[r * (max_tokens + 1) + i])
+      }
+      let ids_s: str = strbuf_finish(id_sb)
+      strbuf_free(id_sb)
+      io.print("AGENT[{r}] GEN_IDS:{ids_s}")
+    } else {
+      let gvec: VecI64 = vec_i64_new()
+      for i in 0..glen { vec_i64_push(gvec, out_gen_ids[r * (max_tokens + 1) + i]) }
+      let txt: str = tok_decode_all(tk, gvec, false)
+      vec_i64_free(gvec)
+      io.print("AGENT[{r}]: {txt}")
+    }
+  }
+
+  io.print("BATCH_SUMMARY:")
+  kv_print_stats(pool)
+
+  vec_str_free(out_texts)
+  free_buf(out_gen_ids)
+  free_buf(out_gen_lens)
+  free_buf(one_logits)
+  free_buf(one_seed)
+  free_buf(step_toks)
+  free_buf(step_poss)
+  free_buf(step_sidxs)
+  free_buf(step_wbs)
+  free_buf(slot_decoding)
+  free_buf(slot_seed)
+  free_buf(slot_parent_h)
+  free_buf(slot_gen_cnt)
+  free_buf(slot_pos)
+  free_buf(slot_prompt_len)
+  free_buf(slot_req_id)
+  free_buf(slot_active)
+  free_buf(slot_tokens)
+  free_buf(block_tables)
+  batch_ws_free(ws)
+  return 0
+}

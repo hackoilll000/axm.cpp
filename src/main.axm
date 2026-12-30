@@ -14,19 +14,215 @@ import "src/tokenizer.axm"
 import "src/tensor.axm"
 import "src/model.axm"
 import "src/sampler.axm"
+import "src/kv_paged.axm"
+import "src/prefix_cache.axm"
+import "src/flash_attn.axm"
+import "src/scheduler.axm"
 
 fn print_usage() -> void {
-  io.print("AXM.cpp 0.1.0 — Standalone Local LLM Inference Engine (Apache-2.0)")
+  io.print("AXM.cpp 0.2.0 — Standalone Local LLM Inference Engine (Apache-2.0)")
   io.print("Usage:")
-  io.print("  axmcpp info -m <model.gguf>")
-  io.print("  axmcpp run  -m <model.gguf> -p \"<prompt>\" [--max-tokens N] [--temp F] [--top-k N]")
-  io.print("              [--top-p F] [--min-p F] [--repeat-penalty F] [--seed N]")
-  io.print("              [--ctx-size N] [--threads N] [--max-ram-mb N] [--kv-f16]")
-  io.print("              [--no-bos] [--dump-logits <path>] [--print-ids]")
-  io.print("  axmcpp chat -m <model.gguf> [--ctx-size N] [--max-tokens N] [--temp F] [--seed N]")
-  io.print("              [--threads N] [--max-ram-mb N] [--kv-f16]")
-  io.print("  axmcpp test-tok -m <model.gguf> -t \"<text>\" [--no-bos]")
+  io.print("  axmcpp info  -m <model.gguf>")
+  io.print("  axmcpp run   -m <model.gguf> -p \"<prompt>\" [--max-tokens N] [--temp F] [--top-k N]")
+  io.print("               [--top-p F] [--min-p F] [--repeat-penalty F] [--seed N]")
+  io.print("               [--ctx-size N] [--threads N] [--max-ram-mb N] [--kv-f16]")
+  io.print("               [--kv-type f16|q8_0|fp8] [--kv-stats] [--no-bos] [--dump-logits <path>] [--print-ids]")
+  io.print("  axmcpp batch -m <model.gguf> --system \"<shared>\" --prompts-file <file.txt> --agents N")
+  io.print("               [--max-tokens N] [--temp F] [--seed N] [--kv-type f16|q8_0|fp8]")
+  io.print("               [--max-ram-mb N] [--max-blocks N] [--ctx-size N] [--threads N]")
+  io.print("               [--no-prefix-cache] [--no-bos] [--print-ids]")
+  io.print("  axmcpp chat  -m <model.gguf> [--ctx-size N] [--max-tokens N] [--temp F] [--seed N]")
+  io.print("               [--threads N] [--max-ram-mb N] [--kv-f16]")
+  io.print("  axmcpp test-tok     -m <model.gguf> -t \"<text>\" [--no-bos]")
   io.print("  axmcpp test-dequant -m <model.gguf> --tensor <name> --out <path>")
+  io.print("  axmcpp test-flash")
+  io.print("  axmcpp test-kv-pool")
+}
+
+fn split_prompt_lines(content: str, out: VecStr) -> void {
+  let n: i64 = str_len(content)
+  let mut start: i64 = 0
+  let mut i: i64 = 0
+  while i <= n {
+    let mut is_end: bool = false
+    if i == n {
+      is_end = true
+    } else if str_char_at(content, i) == 10 {
+      is_end = true
+    }
+    if is_end {
+      let mut end_idx: i64 = i
+      if end_idx > start && str_char_at(content, end_idx - 1) == 13 {
+        end_idx = end_idx - 1
+      }
+      if end_idx > start {
+        vec_str_push(out, str_substr(content, start, end_idx))
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+}
+
+fn run_test_flash() -> i32 {
+  let hd: i64 = 32
+  let n_kv: i64 = 2
+  let pool: PagedKvPool = kv_pool_new(1, n_kv, hd, kv_type_f16(), 4, 8)
+  let pc: PrefixCache = prefix_cache_new(8)
+  let bt: [i64] = alloc_i64(8)
+  for i in 0..8 { bt[i] = -1 }
+  let kv_dim: i64 = n_kv * hd
+  let k_vec: [f32] = alloc_f32(kv_dim)
+  let v_vec: [f32] = alloc_f32(kv_dim)
+  let q_vec: [f32] = alloc_f32(hd)
+  let out_flash: [f32] = alloc_f32(hd)
+  let out_naive: [f32] = alloc_f32(hd)
+  let tile_scores: [f32] = alloc_f32(16)
+  let o_acc: [f32] = alloc_f32(hd)
+
+  # Fill 63 tokens across 4 physical 16-token pages deterministically
+  let max_seq: i64 = 63
+  for pos in 0..max_seq {
+    let bid: i64 = kv_ensure_writable_block(pool, pc, bt, 0, pos / 16)
+    for d in 0..kv_dim {
+      k_vec[d] = ((((pos * 31 + d * 17) % 101) - 50) as f32) * (0.04 as f32)
+      v_vec[d] = ((((pos * 13 + d * 29) % 97) - 48) as f32) * (0.05 as f32)
+    }
+    kv_pool_store_kv(pool, bid, 0, pos % 16, k_vec, v_vec)
+  }
+  for d in 0..hd {
+    q_vec[d] = ((((d * 23 + 7) % 61) - 30) as f32) * (0.08 as f32)
+  }
+
+  let scale: f32 = (1.0 / sqrt(hd as f64)) as f32
+  let lens: [i64] = alloc_i64(6)
+  lens[0] = 1
+  lens[1] = 15
+  lens[2] = 16
+  lens[3] = 17
+  lens[4] = 48
+  lens[5] = 63
+
+  let mut max_err: f64 = 0.0
+  for li in 0..6 {
+    let slen: i64 = lens[li]
+    for mode in 0..3 {
+      let mut cap: f32 = 0.0 as f32
+      let mut win: i64 = 0
+      if mode == 1 { cap = 5.0 as f32 }
+      if mode == 2 { win = 20 }
+      flash_attn_head(pool, bt, 0, 0, slen, 1, q_vec, 0, out_flash, 0, scale, cap, win, tile_scores, o_acc)
+      naive_attn_head_oracle(pool, bt, 0, 0, slen, 1, q_vec, 0, out_naive, 0, scale, cap, win)
+      for d in 0..hd {
+        let mut e: f64 = (out_flash[d] - out_naive[d]) as f64
+        if e < 0.0 { e = 0.0 - e }
+        if e > max_err { max_err = e }
+      }
+    }
+  }
+  kv_release_seq(pool, bt, 0, 8)
+  let err_s: str = axm_ffi_f64_to_sci(max_err)
+  io.print("FLASH_ATTN_TEST max_abs_err={err_s}")
+  let mut rc: i32 = 0
+  if max_err >= 0.0001 { rc = 1 }
+
+  free_buf(lens)
+  free_buf(o_acc)
+  free_buf(tile_scores)
+  free_buf(out_naive)
+  free_buf(out_flash)
+  free_buf(q_vec)
+  free_buf(v_vec)
+  free_buf(k_vec)
+  free_buf(bt)
+  prefix_cache_free(pc)
+  kv_pool_free(pool)
+  return rc
+}
+
+fn run_test_kv_pool() -> i32 {
+  # Tight 12-block pool running 72 sequences with shared prefixes, CoW forks, and forced LRU evictions
+  let pool: PagedKvPool = kv_pool_new(1, 2, 32, kv_type_f16(), 1, 12)
+  let pc: PrefixCache = prefix_cache_new(12)
+  let seq_toks: [i64] = alloc_i64(48)
+  let bt_a: [i64] = alloc_i64(4)
+  let bt_b: [i64] = alloc_i64(4)
+  for i in 0..4 {
+    bt_a[i] = -1
+    bt_b[i] = -1
+  }
+
+  for s in 0..72 {
+    # Every 4 sequences share a prefix family; distinct families force LRU eviction on 12-block pool
+    let fam: i64 = s / 4
+    for t in 0..32 {
+      seq_toks[t] = (fam * 100) + t + 1
+    }
+    for t in 32..40 {
+      seq_toks[t] = (s * 1000) + t
+    }
+    let matched: i64 = prefix_match_and_attach(pc, pool, bt_a, 0, seq_toks, 40)
+    let mut ph: u64 = 0
+    for bi in 0..(matched / 16) {
+      ph = prefix_hash_block(ph, seq_toks, bi * 16)
+    }
+    for pos in matched..40 {
+      let bid: i64 = kv_ensure_writable_block(pool, pc, bt_a, 0, pos / 16)
+      if bid < 0 {
+        sys_eprintln("error: tight pool failed to evict ref_count==0 block")
+        free_buf(bt_b)
+        free_buf(bt_a)
+        free_buf(seq_toks)
+        prefix_cache_free(pc)
+        kv_pool_free(pool)
+        return 1
+      }
+      if (pos % 16) == 15 {
+        ph = prefix_commit_completed_block(pc, pool, bid, ph, seq_toks, pos - 15)
+      }
+    }
+    # Fork a CoW sequence sharing block 0 and mutating a slot inside it
+    let shared0: i64 = bt_a[0]
+    pool.ref_count[shared0] = pool.ref_count[shared0] + 1
+    bt_b[0] = shared0
+    let cow_bid: i64 = kv_ensure_writable_block(pool, pc, bt_b, 0, 0)
+    if cow_bid < 0 || cow_bid == shared0 {
+      sys_eprintln("error: CoW failed to isolate shared block")
+      kv_release_seq(pool, bt_b, 0, 4)
+      kv_release_seq(pool, bt_a, 0, 4)
+      free_buf(bt_b)
+      free_buf(bt_a)
+      free_buf(seq_toks)
+      prefix_cache_free(pc)
+      kv_pool_free(pool)
+      return 1
+    }
+    kv_release_seq(pool, bt_b, 0, 4)
+    kv_release_seq(pool, bt_a, 0, 4)
+  }
+
+  let free_b: i64 = kv_pool_free_blocks(pool)
+  let evict_b: i64 = kv_pool_cached_evictable(pool)
+  let active_b: i64 = kv_pool_active_blocks(pool)
+  let total_b: i64 = kv_pool_total_blocks(pool)
+  let evicts: i64 = pool.state[3]
+  let cows: i64 = pool.state[4]
+  let hits: i64 = pool.state[7]
+  io.print("KV_POOL_TEST total={total_b} free={free_b} evictable={evict_b} active={active_b} evictions={evicts} cow_copies={cows} prefix_hits={hits}")
+
+  let mut rc: i32 = 0
+  if active_b != 0 { rc = 1 }
+  if free_b + evict_b != total_b { rc = 1 }
+  if evicts <= 0 { rc = 1 }
+  if cows <= 0 { rc = 1 }
+  if hits <= 0 { rc = 1 }
+
+  free_buf(bt_b)
+  free_buf(bt_a)
+  free_buf(seq_toks)
+  prefix_cache_free(pc)
+  kv_pool_free(pool)
+  return rc
 }
 
 fn format_chat_turn(arch_id: i64, user_msg: str) -> str {
@@ -61,13 +257,24 @@ pub fn main() -> i32 uses fs.read, fs.write {
     return 0
   }
 
+  if str_eq(cmd, "test-flash") {
+    return run_test_flash()
+  }
+  if str_eq(cmd, "test-kv-pool") {
+    return run_test_kv_pool()
+  }
+
   let mut model_path: str = ""
   let mut prompt: str = ""
+  let mut system_prompt: str = ""
+  let mut prompts_file: str = ""
   let mut test_text: str = ""
   let mut tensor_name: str = ""
   let mut out_path: str = ""
   let mut dump_logits_path: str = ""
   let mut max_tokens: i64 = 64
+  let mut max_agents: i64 = 16
+  let mut max_blocks: i64 = 0
   let mut temp: f32 = 0.0 as f32
   let mut top_k: i64 = 40
   let mut top_p: f32 = 0.95 as f32
@@ -78,6 +285,10 @@ pub fn main() -> i32 uses fs.read, fs.write {
   let mut threads: i64 = 0
   let mut max_ram_mb: i64 = 0
   let mut kv_f16: bool = false
+  let mut use_paged_kv: bool = false
+  let mut kv_type: i64 = kv_type_f16()
+  let mut kv_stats: bool = false
+  let mut use_prefix_cache: bool = true
   let mut add_bos: bool = true
   let mut print_ids: bool = false
 
@@ -134,6 +345,28 @@ pub fn main() -> i32 uses fs.read, fs.write {
       ai = ai + 2
     } else if str_eq(a, "--kv-f16") {
       kv_f16 = true
+      ai = ai + 1
+    } else if str_eq(a, "--kv-type") && ai + 1 < argc {
+      kv_type = parse_kv_type(sys_argv(ai + 1))
+      use_paged_kv = true
+      ai = ai + 2
+    } else if str_eq(a, "--kv-stats") {
+      kv_stats = true
+      ai = ai + 1
+    } else if str_eq(a, "--system") && ai + 1 < argc {
+      system_prompt = sys_argv(ai + 1)
+      ai = ai + 2
+    } else if str_eq(a, "--prompts-file") && ai + 1 < argc {
+      prompts_file = sys_argv(ai + 1)
+      ai = ai + 2
+    } else if str_eq(a, "--agents") && ai + 1 < argc {
+      max_agents = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--max-blocks") && ai + 1 < argc {
+      max_blocks = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--no-prefix-cache") {
+      use_prefix_cache = false
       ai = ai + 1
     } else if str_eq(a, "--no-bos") {
       add_bos = false
@@ -290,6 +523,31 @@ pub fn main() -> i32 uses fs.read, fs.write {
       repeat_window: 64,
     }
 
+    if use_paged_kv {
+      let mut mb: i64 = max_ram_mb
+      if mb <= 0 { mb = 32 }
+      let pool: PagedKvPool = kv_pool_new(m.n_layers, m.n_kv_heads, m.head_dim, kv_type, mb, max_blocks)
+      let pc: PrefixCache = prefix_cache_new(pool.total_blocks)
+      let ws: BatchWorkspace = batch_ws_new(m, 1)
+      let rc: i32 = run_paged_single(m, g, tk, pool, pc, ws, prompt_ids, max_tokens, scfg, seed, use_prefix_cache, print_ids, dump_logits_path)
+      if kv_stats {
+        io.print("KV_STATS:")
+        kv_print_stats(pool)
+      }
+      batch_ws_free(ws)
+      prefix_cache_free(pc)
+      kv_pool_free(pool)
+      free_buf(seed_box)
+      vec_i64_free(gen_ids)
+      vec_i64_free(pending_utf8)
+      vec_i64_free(history)
+      vec_i64_free(prompt_ids)
+      model_free(m)
+      tok_free(tk)
+      gguf_close(g)
+      return rc
+    }
+
     # Prefill prompt tokens sequentially
     let mut pos: i64 = 0
     let mut next_tok: i64 = 0
@@ -422,6 +680,53 @@ pub fn main() -> i32 uses fs.read, fs.write {
     tok_free(tk)
     gguf_close(g)
     return 0
+  }
+
+  if str_eq(cmd, "batch") {
+    let m: TransformerModel = model_init(g, ctx_size, max_ram_mb, kv_f16)
+    if !m.valid {
+      sys_eprintln("error: model initialization failed")
+      model_free(m)
+      tok_free(tk)
+      gguf_close(g)
+      return 1
+    }
+    let prompts: VecStr = vec_str_new()
+    if !str_eq(prompts_file, "") {
+      if !fs.exists(prompts_file) {
+        sys_eprintln(str_concat("error: prompts file not found: ", prompts_file))
+        vec_str_free(prompts)
+        model_free(m)
+        tok_free(tk)
+        gguf_close(g)
+        return 1
+      }
+      let content: str = fs.read_file(prompts_file)
+      split_prompt_lines(content, prompts)
+    } else if !str_eq(prompt, "") {
+      vec_str_push(prompts, prompt)
+    }
+
+    let mut mb: i64 = max_ram_mb
+    if mb <= 0 { mb = 64 }
+    let pool: PagedKvPool = kv_pool_new(m.n_layers, m.n_kv_heads, m.head_dim, kv_type, mb, max_blocks)
+    let pc: PrefixCache = prefix_cache_new(pool.total_blocks)
+    let scfg = SamplerConfig {
+      temperature: temp,
+      top_k: top_k,
+      top_p: top_p,
+      min_p: min_p,
+      repeat_penalty: repeat_penalty,
+      repeat_window: 64,
+    }
+    let rc: i32 = run_continuous_batch(m, g, tk, pool, pc, system_prompt, prompts, max_agents, max_tokens, scfg, seed, add_bos, use_prefix_cache, print_ids)
+    prefix_cache_free(pc)
+    kv_pool_free(pool)
+    vec_str_free(prompts)
+    model_free(m)
+    tok_free(tk)
+    gguf_close(g)
+    return rc
   }
 
   sys_eprintln(str_concat("error: unknown command: ", cmd))

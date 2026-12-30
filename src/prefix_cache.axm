@@ -1,0 +1,327 @@
+/// AXM.cpp Phase 2 — Automatic Prefix Caching with XXH64 + LRU Eviction (Pure AXM-LANG)
+/// Maps chained 64-bit block content hashes (parent_hash, token_ids[0..15]) -> phys_block_id.
+/// Verifies full 16-token equality on lookup to guarantee zero hash-collision aliasing.
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/kv_paged.axm"
+
+pub struct PrefixCache {
+  cap: i64,
+  mask: i64,
+  ht_keys: [u64],
+  ht_vals: [i64],
+}
+
+fn next_pow2(n: i64) -> i64 {
+  let mut p: i64 = 16
+  while p < n {
+    p = p * 2
+  }
+  return p
+}
+
+fn rotl64(x: u64, r: u64) -> u64 {
+  return (x << r) | (x >> (64 - r))
+}
+
+/// Chained XXH64 content hash for a complete 16-token block.
+pub fn prefix_hash_block(parent_hash: u64, tokens: [i64], start_idx: i64) -> u64 {
+  let p1: u64 = 0x9E3779B185EBCA87
+  let p2: u64 = 0xC2B2AE3D27D4EB4F
+  let p3: u64 = 0x165667B19E3779F9
+  let p4: u64 = 0x85EBCA77C2B2AE63
+  let p5: u64 = 0x27D4EB2F165667C5
+
+  let mut h: u64 = parent_hash +% p5 +% (16 * 8)
+  for i in 0..16 {
+    let k: u64 = (tokens[start_idx + i] as u64) *% p2
+    h = h ^ (rotl64(k, 31) *% p1)
+    h = (rotl64(h, 27) *% p1) +% p4
+  }
+  h = h ^ (h >> 33)
+  h = h *% p2
+  h = h ^ (h >> 29)
+  h = h *% p3
+  h = h ^ (h >> 32)
+  # Reserve 0 as sentinel for "unhashed"
+  if h == 0 { return 1 }
+  return h
+}
+
+pub fn prefix_cache_new(total_blocks: i64) -> PrefixCache {
+  let cap: i64 = next_pow2(total_blocks * 4 + 32)
+  let ht_keys: [u64] = alloc_i64(cap) as [u64]
+  let ht_vals: [i64] = alloc_i64(cap)
+  for i in 0..cap {
+    ht_keys[i] = 0
+    ht_vals[i] = -1
+  }
+  return PrefixCache {
+    cap: cap,
+    mask: cap - 1,
+    ht_keys: ht_keys,
+    ht_vals: ht_vals,
+  }
+}
+
+pub fn prefix_cache_free(pc: PrefixCache) -> void {
+  free_buf(pc.ht_keys)
+  free_buf(pc.ht_vals)
+}
+
+fn tokens_match_block(pool: PagedKvPool, bid: i64, tokens: [i64], start_idx: i64) -> bool {
+  if pool.tok_valid[bid] != 1 { return false }
+  let base: i64 = bid * kv_block_size()
+  for i in 0..16 {
+    if pool.tok_store[base + i] != tokens[start_idx + i] {
+      return false
+    }
+  }
+  return true
+}
+
+/// Remove (h, bid) from open-addressing hash table using tombstone (-2).
+pub fn prefix_ht_remove(pc: PrefixCache, h: u64, bid: i64) -> void {
+  if h == 0 { return }
+  let mut idx: i64 = (h as i64) & pc.mask
+  for step in 0..pc.cap {
+    let v: i64 = pc.ht_vals[idx]
+    if v == -1 { return }
+    if v == bid && pc.ht_keys[idx] == h {
+      pc.ht_keys[idx] = 0
+      pc.ht_vals[idx] = -2
+      return
+    }
+    idx = (idx + 1) & pc.mask
+  }
+}
+
+/// Lookup a physical block matching chained hash `h` AND exact 16 token IDs.
+pub fn prefix_ht_lookup(pc: PrefixCache, pool: PagedKvPool, h: u64, tokens: [i64], start_idx: i64) -> i64 {
+  if h == 0 { return -1 }
+  let mut idx: i64 = (h as i64) & pc.mask
+  for step in 0..pc.cap {
+    let v: i64 = pc.ht_vals[idx]
+    if v == -1 { return -1 }
+    if v >= 0 && pc.ht_keys[idx] == h {
+      if tokens_match_block(pool, v, tokens, start_idx) {
+        return v
+      }
+    }
+    idx = (idx + 1) & pc.mask
+  }
+  return -1
+}
+
+/// Insert a completed 16-token physical block into the prefix cache and LRU tail.
+pub fn prefix_cache_insert(pc: PrefixCache, pool: PagedKvPool, bid: i64, h: u64, tokens: [i64], start_idx: i64) -> void {
+  if bid < 0 || h == 0 { return }
+  # If already cached under same hash, just refresh LRU
+  if pool.in_cache[bid] == 1 && pool.block_hash[bid] == h {
+    kv_lru_touch(pool, bid)
+    return
+  }
+  # If already cached under different hash, remove old entry first
+  if pool.in_cache[bid] == 1 {
+    prefix_ht_remove(pc, pool.block_hash[bid], bid)
+    kv_lru_remove(pool, bid)
+    pool.in_cache[bid] = 0
+    pool.state[2] = pool.state[2] - 1
+  }
+  # Check if another block already owns exact same (h, tokens)
+  let existing: i64 = prefix_ht_lookup(pc, pool, h, tokens, start_idx)
+  if existing >= 0 {
+    return
+  }
+
+  let mut idx: i64 = (h as i64) & pc.mask
+  let mut insert_at: i64 = -1
+  for step in 0..pc.cap {
+    let v: i64 = pc.ht_vals[idx]
+    if v == -1 || v == -2 {
+      insert_at = idx
+      break
+    }
+    idx = (idx + 1) & pc.mask
+  }
+  if insert_at < 0 { return }
+
+  # Persist exact 16 token IDs on the block for collision-free verification
+  let base: i64 = bid * kv_block_size()
+  for i in 0..16 {
+    pool.tok_store[base + i] = tokens[start_idx + i]
+  }
+  pool.tok_valid[bid] = 1
+  pool.block_hash[bid] = h
+  pool.in_cache[bid] = 1
+  pc.ht_keys[insert_at] = h
+  pc.ht_vals[insert_at] = bid
+  pool.state[2] = pool.state[2] + 1
+  kv_lru_push_tail(pool, bid)
+}
+
+/// Allocate a physical KV page: O(1) free-list first, then LRU eviction of ref_count==0 blocks.
+pub fn kv_alloc_block(pool: PagedKvPool, pc: PrefixCache) -> i64 {
+  let top: i64 = pool.state[0]
+  if top > 0 {
+    let new_top: i64 = top - 1
+    pool.state[0] = new_top
+    let bid: i64 = pool.free_stack[new_top]
+    pool.ref_count[bid] = 1
+    pool.in_cache[bid] = 0
+    pool.block_hash[bid] = 0
+    pool.tok_valid[bid] = 0
+    return bid
+  }
+
+  # Free-list empty: evict oldest cached block with ref_count == 0
+  let mut cur: i64 = pool.state[5] # lru_head
+  while cur >= 0 {
+    let nxt: i64 = pool.lru_next[cur]
+    if pool.ref_count[cur] == 0 {
+      prefix_ht_remove(pc, pool.block_hash[cur], cur)
+      kv_lru_remove(pool, cur)
+      pool.in_cache[cur] = 0
+      pool.state[2] = pool.state[2] - 1
+      pool.state[3] = pool.state[3] + 1 # evictions++
+      pool.block_hash[cur] = 0
+      pool.tok_valid[cur] = 0
+      pool.ref_count[cur] = 1
+      return cur
+    }
+    cur = nxt
+  }
+
+  pool.state[9] = 1 # oom_flag
+  return -1
+}
+
+/// Release one physical page held by a sequence.
+/// Cached pages stay resident with ref_count==0 (evictable via LRU); uncached return to free-list.
+pub fn kv_release_block(pool: PagedKvPool, bid: i64) -> void {
+  if bid < 0 || bid >= pool.total_blocks { return }
+  let rc: i64 = pool.ref_count[bid]
+  if rc <= 0 { return }
+  let next_rc: i64 = rc - 1
+  pool.ref_count[bid] = next_rc
+  if next_rc == 0 {
+    if pool.in_cache[bid] == 0 {
+      kv_push_free(pool, bid)
+    }
+  }
+}
+
+/// Release all physical pages referenced by a sequence's page table.
+pub fn kv_release_seq(pool: PagedKvPool, block_table: [i64], table_base: i64, n_blocks: i64) -> void {
+  for i in 0..n_blocks {
+    let bid: i64 = block_table[table_base + i]
+    if bid >= 0 {
+      kv_release_block(pool, bid)
+      block_table[table_base + i] = -1
+    }
+  }
+}
+
+/// Ensure sequence has a writable physical page for logical index `log_idx`.
+/// Performs Copy-on-Write if `ref_count[bid] > 1`.
+pub fn kv_ensure_writable_block(pool: PagedKvPool, pc: PrefixCache, block_table: [i64], table_base: i64, log_idx: i64) -> i64 {
+  let bid: i64 = block_table[table_base + log_idx]
+  if bid < 0 {
+    let nb: i64 = kv_alloc_block(pool, pc)
+    block_table[table_base + log_idx] = nb
+    return nb
+  }
+  if pool.ref_count[bid] > 1 || pool.in_cache[bid] == 1 {
+    # Copy-on-Write: never mutate a shared or cached read-only prefix block!
+    let nb: i64 = kv_alloc_block(pool, pc)
+    if nb < 0 { return -1 }
+    kv_pool_copy_page(pool, nb, bid)
+    kv_release_block(pool, bid)
+    block_table[table_base + log_idx] = nb
+    return nb
+  }
+  return bid
+}
+
+/// Match full 16-token prefix blocks in O(1), attach them with ref_count++,
+/// and return the number of cached prompt tokens that can skip prefill!
+/// Leaves at least the final token (n_prompt - 1) un-cached so logits are computed fresh.
+pub fn prefix_match_and_attach(
+  pc: PrefixCache,
+  pool: PagedKvPool,
+  block_table: [i64],
+  table_base: i64,
+  prompt_ids: [i64],
+  n_prompt: i64
+) -> i64 {
+  let max_match_toks: i64 = n_prompt - 1
+  if max_match_toks < 16 { return 0 }
+  let n_full: i64 = max_match_toks / 16
+  let mut parent_h: u64 = 0
+  let mut matched_blocks: i64 = 0
+
+  for bi in 0..n_full {
+    let h: u64 = prefix_hash_block(parent_h, prompt_ids, bi * 16)
+    let bid: i64 = prefix_ht_lookup(pc, pool, h, prompt_ids, bi * 16)
+    if bid < 0 {
+      pool.state[8] = pool.state[8] + 1 # prefix_misses++
+      break
+    }
+    pool.ref_count[bid] = pool.ref_count[bid] + 1
+    kv_lru_touch(pool, bid)
+    block_table[table_base + bi] = bid
+    pool.state[7] = pool.state[7] + 1 # prefix_hits++
+    parent_h = h
+    matched_blocks = matched_blocks + 1
+  }
+  return matched_blocks * 16
+}
+
+/// Record a newly completed 16-token block into the prefix cache after its KV values are written.
+pub fn prefix_commit_completed_block(
+  pc: PrefixCache,
+  pool: PagedKvPool,
+  bid: i64,
+  parent_hash: u64,
+  seq_tokens: [i64],
+  start_idx: i64
+) -> u64 {
+  let h: u64 = prefix_hash_block(parent_hash, seq_tokens, start_idx)
+  prefix_cache_insert(pc, pool, bid, h, seq_tokens, start_idx)
+  return h
+}
+
+pub fn prefix_reuse_pct(pool: PagedKvPool) -> f64 {
+  let hits: i64 = pool.state[7]
+  let misses: i64 = pool.state[8]
+  let total: i64 = hits + misses
+  if total <= 0 { return 0.0 }
+  return ((hits as f64) * 100.0) / (total as f64)
+}
+
+pub fn kv_print_stats(pool: PagedKvPool) -> void {
+  let hits: i64 = pool.state[7]
+  let misses: i64 = pool.state[8]
+  let free_b: i64 = kv_pool_free_blocks(pool)
+  let evict_b: i64 = kv_pool_cached_evictable(pool)
+  let active_b: i64 = kv_pool_active_blocks(pool)
+  let total_b: i64 = pool.state[1]
+  let evicts: i64 = pool.state[3]
+  let cows: i64 = pool.state[4]
+  let pct_s: str = axm_ffi_f64_to_str(prefix_reuse_pct(pool))
+  let kvt: str = kv_type_name(pool.kv_type)
+  let kvb: i64 = kv_pool_total_bytes(pool)
+  io.print("  kv_type:                 {kvt}")
+  io.print("  kv_pool_bytes:           {kvb}")
+  io.print("  block_size:              16")
+  io.print("  total_blocks:            {total_b}")
+  io.print("  free_blocks:             {free_b}")
+  io.print("  cached_evictable_blocks: {evict_b}")
+  io.print("  active_blocks:           {active_b}")
+  io.print("  evictions:               {evicts}")
+  io.print("  cow_copies:              {cows}")
+  io.print("  prefix_blocks_hit:       {hits}")
+  io.print("  prefix_blocks_missed:    {misses}")
+  io.print("  prefix_reuse_pct:        {pct_s}%")
+}

@@ -1,0 +1,193 @@
+/// AXM.cpp Phase 2 — Tiled FlashAttention with Online Running-Max Softmax (Pure AXM-LANG)
+/// Tiles directly over physical 16-token KV pages (Bc = 16) in tiny L1 scratch memory.
+/// Never materializes the full N x N attention score matrix in RAM.
+/// Supports GQA, f16/q8_0/fp8 KV formats, Gemma softcapping, and sliding-window masking.
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/kv_paged.axm"
+
+/// Compute Tiled FlashAttention output for ONE query head `h` into `out_vec[out_off .. out_off + head_dim]`.
+/// `tile_scores`: fixed 16-element L1 scratch buffer (Bc = 16).
+/// `o_acc`: fixed head_dim-element running output accumulator.
+pub fn flash_attn_head(
+  pool: PagedKvPool,
+  block_table: [i64],
+  table_base: i64,
+  layer: i64,
+  seq_len: i64,
+  kv_head: i64,
+  q_vec: [f32],
+  q_off: i64,
+  out_vec: [f32],
+  out_off: i64,
+  scale: f32,
+  softcap: f32,
+  window_size: i64,
+  tile_scores: [f32],
+  o_acc: [f32]
+) -> void {
+  let hd: i64 = pool.head_dim
+  for d in 0..hd {
+    o_acc[d] = 0.0 as f32
+  }
+
+  let mut start_pos: i64 = 0
+  if window_size > 0 && seq_len > window_size {
+    start_pos = seq_len - window_size
+  }
+
+  let first_log_blk: i64 = start_pos / 16
+  let last_log_blk: i64 = (seq_len - 1) / 16
+
+  let mut m_old: f32 = -1000000000.0 as f32
+  let mut l_sum: f64 = 0.0
+  let mut first_tile: bool = true
+
+  for log_blk in first_log_blk..(last_log_blk + 1) {
+    let bid: i64 = block_table[table_base + log_blk]
+    let blk_start_pos: i64 = log_blk * 16
+    let mut t_lo: i64 = 0
+    if start_pos > blk_start_pos {
+      t_lo = start_pos - blk_start_pos
+    }
+    let mut t_hi: i64 = 16
+    if seq_len < blk_start_pos + 16 {
+      t_hi = seq_len - blk_start_pos
+    }
+    let tile_len: i64 = t_hi - t_lo
+    if tile_len <= 0 { continue }
+
+    # 1. Compute tile scores Q * K^T / sqrt(d) directly from physical 16-token page
+    let mut m_tile: f32 = -1000000000.0 as f32
+    for ti in 0..tile_len {
+      let t_in_blk: i64 = t_lo + ti
+      let k_off: i64 = kv_slot_offset(pool, bid, layer, t_in_blk, kv_head)
+      let mut sc: f32 = kv_dot_head(pool, pool.pool_k, k_off, q_vec, q_off) * scale
+      if softcap > (0.0 as f32) {
+        sc = axm_ffi_tanhf(sc / softcap) * softcap
+      }
+      tile_scores[ti] = sc
+      if sc > m_tile {
+        m_tile = sc
+      }
+    }
+
+    # 2. Online running-max softmax update (FlashAttention recurrence)
+    let mut m_new: f32 = m_tile
+    if !first_tile && m_old > m_new {
+      m_new = m_old
+    }
+    let mut alpha: f32 = 0.0 as f32
+    if !first_tile {
+      alpha = axm_ffi_expf(m_old - m_new)
+      l_sum = l_sum * (alpha as f64)
+      for d in 0..hd {
+        o_acc[d] = o_acc[d] * alpha
+      }
+    }
+
+    # 3. Accumulate exp(s - m_new) * V for this 16-token tile
+    for ti in 0..tile_len {
+      let p: f32 = axm_ffi_expf(tile_scores[ti] - m_new)
+      l_sum = l_sum + (p as f64)
+      let t_in_blk: i64 = t_lo + ti
+      let v_off: i64 = kv_slot_offset(pool, bid, layer, t_in_blk, kv_head)
+      kv_accum_head(pool, pool.pool_v, v_off, p, o_acc)
+    }
+
+    m_old = m_new
+    first_tile = false
+  }
+
+  # 4. Normalize final output accumulator by running denominator l
+  let mut inv_l: f32 = 0.0 as f32
+  if l_sum > 0.0 {
+    inv_l = (1.0 / l_sum) as f32
+  }
+  for d in 0..hd {
+    out_vec[out_off + d] = o_acc[d] * inv_l
+  }
+}
+
+/// Tiled FlashAttention across all query heads with GQA mapping.
+pub fn flash_attn_all_heads(
+  pool: PagedKvPool,
+  block_table: [i64],
+  table_base: i64,
+  layer: i64,
+  seq_len: i64,
+  n_heads: i64,
+  n_kv_heads: i64,
+  q_vec: [f32],
+  out_vec: [f32],
+  softcap: f32,
+  window_size: i64,
+  tile_scores: [f32],
+  o_acc: [f32]
+) -> void {
+  let kv_mul: i64 = n_heads / n_kv_heads
+  let scale: f32 = (1.0 / sqrt(pool.head_dim as f64)) as f32
+  for h in 0..n_heads {
+    let kvh: i64 = h / kv_mul
+    let off: i64 = h * pool.head_dim
+    flash_attn_head(
+      pool, block_table, table_base, layer, seq_len, kvh,
+      q_vec, off, out_vec, off, scale, softcap, window_size,
+      tile_scores, o_acc
+    )
+  }
+}
+
+/// Naive full-sequence F32 attention oracle over the same paged KV pool (for unit parity tests only).
+pub fn naive_attn_head_oracle(
+  pool: PagedKvPool,
+  block_table: [i64],
+  table_base: i64,
+  layer: i64,
+  seq_len: i64,
+  kv_head: i64,
+  q_vec: [f32],
+  q_off: i64,
+  out_vec: [f32],
+  out_off: i64,
+  scale: f32,
+  softcap: f32,
+  window_size: i64
+) -> void {
+  let hd: i64 = pool.head_dim
+  let scores: [f32] = alloc_f32(seq_len)
+  let acc: [f32] = alloc_f32(hd)
+  let mut start_pos: i64 = 0
+  if window_size > 0 && seq_len > window_size {
+    start_pos = seq_len - window_size
+  }
+  let mut max_s: f32 = -1000000000.0 as f32
+  for t in start_pos..seq_len {
+    let bid: i64 = block_table[table_base + (t / 16)]
+    let k_off: i64 = kv_slot_offset(pool, bid, layer, t % 16, kv_head)
+    let mut sc: f32 = kv_dot_head(pool, pool.pool_k, k_off, q_vec, q_off) * scale
+    if softcap > (0.0 as f32) {
+      sc = axm_ffi_tanhf(sc / softcap) * softcap
+    }
+    scores[t] = sc
+    if sc > max_s { max_s = sc }
+  }
+  let mut sum_e: f64 = 0.0
+  for t in start_pos..seq_len {
+    let e: f32 = axm_ffi_expf(scores[t] - max_s)
+    scores[t] = e
+    sum_e = sum_e + (e as f64)
+  }
+  let inv: f32 = (1.0 / sum_e) as f32
+  for t in start_pos..seq_len {
+    let bid: i64 = block_table[table_base + (t / 16)]
+    let v_off: i64 = kv_slot_offset(pool, bid, layer, t % 16, kv_head)
+    kv_accum_head(pool, pool.pool_v, v_off, scores[t] * inv, acc)
+  }
+  for d in 0..hd {
+    out_vec[out_off + d] = acc[d]
+  }
+  free_buf(acc)
+  free_buf(scores)
+}
