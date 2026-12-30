@@ -18,19 +18,27 @@ import "src/kv_paged.axm"
 import "src/prefix_cache.axm"
 import "src/flash_attn.axm"
 import "src/scheduler.axm"
+import "src/grammar.axm"
+import "src/speculative.axm"
+import "src/server.axm"
+import "src/gpu_wgpu.axm"
 
 fn print_usage() -> void {
-  io.print("AXM.cpp 0.2.0 — Standalone Local LLM Inference Engine (Apache-2.0)")
+  io.print("AXM.cpp 0.3.0 — Standalone Local LLM Inference Engine (Apache-2.0)")
   io.print("Usage:")
   io.print("  axmcpp info  -m <model.gguf>")
   io.print("  axmcpp run   -m <model.gguf> -p \"<prompt>\" [--max-tokens N] [--temp F] [--top-k N]")
   io.print("               [--top-p F] [--min-p F] [--repeat-penalty F] [--seed N]")
   io.print("               [--ctx-size N] [--threads N] [--max-ram-mb N] [--kv-f16]")
   io.print("               [--kv-type f16|q8_0|fp8] [--kv-stats] [--no-bos] [--dump-logits <path>] [--print-ids]")
+  io.print("               [--draft-model <draft.gguf>] [--draft-k N] [--spec-stats] [--json] [--gpu-layers <N|all>]")
   io.print("  axmcpp batch -m <model.gguf> --system \"<shared>\" --prompts-file <file.txt> --agents N")
   io.print("               [--max-tokens N] [--temp F] [--seed N] [--kv-type f16|q8_0|fp8]")
   io.print("               [--max-ram-mb N] [--max-blocks N] [--ctx-size N] [--threads N]")
   io.print("               [--no-prefix-cache] [--no-bos] [--print-ids]")
+  io.print("  axmcpp serve -m <model.gguf> [--host 127.0.0.1] [--port 8080] [--agents 16]")
+  io.print("               [--kv-type f16|q8_0|fp8] [--draft-model <draft.gguf>] [--max-ram-mb N]")
+  io.print("               [--ctx-size N] [--threads N] [--max-tokens N] [--seed N] [--gpu-layers <N|all>]")
   io.print("  axmcpp chat  -m <model.gguf> [--ctx-size N] [--max-tokens N] [--temp F] [--seed N]")
   io.print("               [--threads N] [--max-ram-mb N] [--kv-f16]")
   io.print("  axmcpp test-tok     -m <model.gguf> -t \"<text>\" [--no-bos]")
@@ -291,6 +299,13 @@ pub fn main() -> i32 uses fs.read, fs.write {
   let mut use_prefix_cache: bool = true
   let mut add_bos: bool = true
   let mut print_ids: bool = false
+  let mut draft_model_path: str = ""
+  let mut draft_k: i64 = 4
+  let mut spec_stats: bool = false
+  let mut use_json: bool = false
+  let mut gpu_layers: i64 = 0
+  let mut host: str = "127.0.0.1"
+  let mut port: i64 = 8080
 
   let mut ai: i64 = 2
   while ai < argc {
@@ -374,6 +389,27 @@ pub fn main() -> i32 uses fs.read, fs.write {
     } else if str_eq(a, "--print-ids") {
       print_ids = true
       ai = ai + 1
+    } else if str_eq(a, "--draft-model") && ai + 1 < argc {
+      draft_model_path = sys_argv(ai + 1)
+      ai = ai + 2
+    } else if str_eq(a, "--draft-k") && ai + 1 < argc {
+      draft_k = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--spec-stats") {
+      spec_stats = true
+      ai = ai + 1
+    } else if str_eq(a, "--json") {
+      use_json = true
+      ai = ai + 1
+    } else if str_eq(a, "--gpu-layers") && ai + 1 < argc {
+      gpu_layers = parse_gpu_layers(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--host") && ai + 1 < argc {
+      host = sys_argv(ai + 1)
+      ai = ai + 2
+    } else if str_eq(a, "--port") && ai + 1 < argc {
+      port = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
     } else {
       ai = ai + 1
     }
@@ -523,6 +559,69 @@ pub fn main() -> i32 uses fs.read, fs.write {
       repeat_window: 64,
     }
 
+    let gb: GpuBackend = gpu_backend_init(gpu_layers, m.n_layers)
+
+    if !str_eq(draft_model_path, "") {
+      let dg: GgufModel = gguf_load(draft_model_path)
+      if !dg.valid {
+        sys_eprintln("error: failed to load draft model")
+        gguf_close(dg)
+        gpu_backend_shutdown(gb)
+        free_buf(seed_box)
+        vec_i64_free(gen_ids)
+        vec_i64_free(pending_utf8)
+        vec_i64_free(history)
+        vec_i64_free(prompt_ids)
+        model_free(m)
+        tok_free(tk)
+        gguf_close(g)
+        return 1
+      }
+      let dm: TransformerModel = model_init(dg, ctx_size, max_ram_mb, kv_f16)
+      if !dm.valid {
+        sys_eprintln("error: draft model initialization failed")
+        model_free(dm)
+        gguf_close(dg)
+        gpu_backend_shutdown(gb)
+        free_buf(seed_box)
+        vec_i64_free(gen_ids)
+        vec_i64_free(pending_utf8)
+        vec_i64_free(history)
+        vec_i64_free(prompt_ids)
+        model_free(m)
+        tok_free(tk)
+        gguf_close(g)
+        return 1
+      }
+      let mut mb: i64 = max_ram_mb
+      if mb <= 0 { mb = 32 }
+      let tgt_pool: PagedKvPool = kv_pool_new(m.n_layers, m.n_kv_heads, m.head_dim, kv_type, mb, max_blocks)
+      let tgt_pc: PrefixCache = prefix_cache_new(tgt_pool.total_blocks)
+      let dft_pool: PagedKvPool = kv_pool_new(dm.n_layers, dm.n_kv_heads, dm.head_dim, kv_type, mb, max_blocks)
+      let dft_pc: PrefixCache = prefix_cache_new(dft_pool.total_blocks)
+      let rc: i32 = run_speculative(m, g, dm, dg, tk, tgt_pool, tgt_pc, dft_pool, dft_pc, prompt_ids, draft_k, max_tokens, scfg, seed, use_json, print_ids, spec_stats || true)
+      if kv_stats {
+        io.print("KV_STATS:")
+        kv_print_stats(tgt_pool)
+      }
+      prefix_cache_free(dft_pc)
+      kv_pool_free(dft_pool)
+      prefix_cache_free(tgt_pc)
+      kv_pool_free(tgt_pool)
+      model_free(dm)
+      gguf_close(dg)
+      gpu_backend_shutdown(gb)
+      free_buf(seed_box)
+      vec_i64_free(gen_ids)
+      vec_i64_free(pending_utf8)
+      vec_i64_free(history)
+      vec_i64_free(prompt_ids)
+      model_free(m)
+      tok_free(tk)
+      gguf_close(g)
+      return rc
+    }
+
     if use_paged_kv {
       let mut mb: i64 = max_ram_mb
       if mb <= 0 { mb = 32 }
@@ -537,6 +636,7 @@ pub fn main() -> i32 uses fs.read, fs.write {
       batch_ws_free(ws)
       prefix_cache_free(pc)
       kv_pool_free(pool)
+      gpu_backend_shutdown(gb)
       free_buf(seed_box)
       vec_i64_free(gen_ids)
       vec_i64_free(pending_utf8)
@@ -564,8 +664,17 @@ pub fn main() -> i32 uses fs.read, fs.write {
     }
 
     # Autoregressive decode loop (zero per-token malloc/free)
+    let gs: JsonGrammarState = json_grammar_new(8)
+    let logits_masked: [f32] = alloc_f32(m.vocab_size)
     for step in 0..max_tokens {
-      next_tok = sample_token(m.buf_logits, m.vocab_size, scfg, seed_box, history, m.buf_probs, m.buf_idxs)
+      if use_json {
+        for vi in 0..m.vocab_size { logits_masked[vi] = m.buf_logits[vi] }
+        json_grammar_mask_logits(gs, tk, logits_masked, m.vocab_size, max_tokens - step)
+        next_tok = sample_token(logits_masked, m.vocab_size, scfg, seed_box, history, m.buf_probs, m.buf_idxs)
+        json_grammar_accept_token(gs, tk, next_tok)
+      } else {
+        next_tok = sample_token(m.buf_logits, m.vocab_size, scfg, seed_box, history, m.buf_probs, m.buf_idxs)
+      }
       vec_i64_push(gen_ids, next_tok)
       vec_i64_push(history, next_tok)
       if tok_is_stop_token(tk, next_tok) {
@@ -582,6 +691,8 @@ pub fn main() -> i32 uses fs.read, fs.write {
         pos = pos + 1
       }
     }
+    free_buf(logits_masked)
+    json_grammar_free(gs)
 
     if print_ids {
       let id_sb: StrBuf = strbuf_with_capacity(vec_i64_len(gen_ids) * 8 + 8)
@@ -599,6 +710,7 @@ pub fn main() -> i32 uses fs.read, fs.write {
       axm_ffi_stdout_flush()
     }
 
+    gpu_backend_shutdown(gb)
     free_buf(seed_box)
     vec_i64_free(gen_ids)
     vec_i64_free(pending_utf8)
@@ -723,6 +835,31 @@ pub fn main() -> i32 uses fs.read, fs.write {
     prefix_cache_free(pc)
     kv_pool_free(pool)
     vec_str_free(prompts)
+    model_free(m)
+    tok_free(tk)
+    gguf_close(g)
+    return rc
+  }
+
+  if str_eq(cmd, "serve") {
+    let m: TransformerModel = model_init(g, ctx_size, max_ram_mb, kv_f16)
+    if !m.valid {
+      sys_eprintln("error: model initialization failed")
+      model_free(m)
+      tok_free(tk)
+      gguf_close(g)
+      return 1
+    }
+    let gb: GpuBackend = gpu_backend_init(gpu_layers, m.n_layers)
+    let mut mb: i64 = max_ram_mb
+    if mb <= 0 { mb = 64 }
+    let pool: PagedKvPool = kv_pool_new(m.n_layers, m.n_kv_heads, m.head_dim, kv_type, mb, max_blocks)
+    let pc: PrefixCache = prefix_cache_new(pool.total_blocks)
+    let has_draft: bool = !str_eq(draft_model_path, "")
+    let rc: i32 = run_http_server(m, g, tk, pool, pc, host, port, max_agents, max_tokens, seed, has_draft)
+    prefix_cache_free(pc)
+    kv_pool_free(pool)
+    gpu_backend_shutdown(gb)
     model_free(m)
     tok_free(tk)
     gguf_close(g)

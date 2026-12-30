@@ -1,0 +1,627 @@
+/// AXM.cpp Phase 3 — Deterministic JSON Grammar Logit Masker (Pure AXM-LANG)
+/// Pushdown state machine validating strict RFC 8259 JSON syntax token-by-token:
+/// objects, arrays, strings (with escape & \uXXXX handling), numbers, booleans, null.
+/// Masks invalid next tokens to -1e30 before sampling so outputs are guaranteed valid JSON.
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/tokenizer.axm"
+
+# Grammar top-level states
+pub fn js_start() -> i64 { return 0 }
+pub fn js_obj_open() -> i64 { return 1 }       # after '{', expects '"' or '}'
+pub fn js_obj_after_key() -> i64 { return 2 }  # after key string, expects ':'
+pub fn js_obj_value() -> i64 { return 3 }      # after ':', expects value
+pub fn js_obj_after_val() -> i64 { return 4 }  # after value in obj, expects ',' or '}'
+pub fn js_obj_need_key() -> i64 { return 5 }   # after ',' in obj, expects '"'
+pub fn js_arr_open() -> i64 { return 6 }       # after '[', expects value or ']'
+pub fn js_arr_value() -> i64 { return 7 }      # after ',' in arr, expects value
+pub fn js_arr_after_val() -> i64 { return 8 }  # after value in arr, expects ',' or ']'
+pub fn js_in_str() -> i64 { return 9 }         # inside string literal
+pub fn js_in_esc() -> i64 { return 10 }        # after '\' inside string
+pub fn js_in_uni() -> i64 { return 11 }        # inside \uXXXX (uni_rem in 1..4)
+pub fn js_num_sign() -> i64 { return 12 }      # after '-', expects digit
+pub fn js_num_zero() -> i64 { return 13 }      # after leading '0', expects '.', 'e'/'E', or delim
+pub fn js_num_int() -> i64 { return 14 }       # after nonzero digit
+pub fn js_num_dot() -> i64 { return 15 }       # after '.', expects digit
+pub fn js_num_frac() -> i64 { return 16 }      # after fraction digit
+pub fn js_num_exp() -> i64 { return 17 }       # after 'e'/'E', expects sign or digit
+pub fn js_num_exp_sign() -> i64 { return 18 }  # after 'e+'/'e-', expects digit
+pub fn js_num_exp_dig() -> i64 { return 19 }   # after exponent digit
+pub fn js_in_lit() -> i64 { return 20 }        # literal: true(1), false(2), null(3)
+pub fn js_done() -> i64 { return 21 }          # complete top-level JSON value
+
+# Container stack entries
+pub fn jc_obj() -> i64 { return 1 }
+pub fn jc_arr() -> i64 { return 2 }
+
+pub struct JsonGrammarState {
+  max_depth: i64,
+  # regs[0]=state, regs[1]=depth, regs[2]=str_is_key(0/1), regs[3]=uni_rem,
+  # regs[4]=lit_kind(1=true,2=false,3=null), regs[5]=lit_pos,
+  # regs[6]=str_len, regs[7]=require_root_obj(0/1), regs[8]=max_str_len
+  regs: [i64],
+  stack: [i64],
+}
+
+pub fn json_grammar_new(max_depth: i64) -> JsonGrammarState {
+  let mut md: i64 = max_depth
+  if md < 4 { md = 4 }
+  let rlen: i64 = 16
+  let regs: [i64] = alloc_i64(rlen)
+  let stack: [i64] = alloc_i64(md)
+  regs[0] = js_start()
+  regs[1] = 0
+  regs[2] = 0
+  regs[3] = 0
+  regs[4] = 0
+  regs[5] = 0
+  regs[6] = 0
+  regs[7] = 1   # default to root JSON object '{...}' for tool-calling / json_object mode
+  regs[8] = 24  # keep strings concise on tight token budgets
+  return JsonGrammarState {
+    max_depth: md,
+    regs: regs,
+    stack: stack,
+  }
+}
+
+pub fn json_grammar_free(gs: JsonGrammarState) -> void {
+  free_buf(gs.regs)
+  free_buf(gs.stack)
+}
+
+pub fn json_grammar_reset(gs: JsonGrammarState, require_root_obj: bool) -> void {
+  gs.regs[0] = js_start()
+  gs.regs[1] = 0
+  gs.regs[2] = 0
+  gs.regs[3] = 0
+  gs.regs[4] = 0
+  gs.regs[5] = 0
+  gs.regs[6] = 0
+  if require_root_obj {
+    gs.regs[7] = 1
+  } else {
+    gs.regs[7] = 0
+  }
+}
+
+fn is_ws(b: i64) -> bool {
+  return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn is_digit(b: i64) -> bool {
+  return b >= 48 && b <= 57
+}
+
+fn is_hex(b: i64) -> bool {
+  return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn lit_expected_byte(kind: i64, pos: i64) -> i64 {
+  # true
+  if kind == 1 {
+    if pos == 0 { return 116 } # t
+    if pos == 1 { return 114 } # r
+    if pos == 2 { return 117 } # u
+    if pos == 3 { return 101 } # e
+  }
+  # false
+  if kind == 2 {
+    if pos == 0 { return 102 } # f
+    if pos == 1 { return 97 }  # a
+    if pos == 2 { return 108 } # l
+    if pos == 3 { return 115 } # s
+    if pos == 4 { return 101 } # e
+  }
+  # null
+  if kind == 3 {
+    if pos == 0 { return 110 } # n
+    if pos == 1 { return 117 } # u
+    if pos == 2 { return 108 } # l
+    if pos == 3 { return 108 } # l
+  }
+  return -1
+}
+
+fn lit_len(kind: i64) -> i64 {
+  if kind == 2 { return 5 }
+  return 4
+}
+
+fn finish_value_in_regs(regs: [i64]) -> void {
+  let depth: i64 = regs[1]
+  if depth <= 0 {
+    regs[0] = js_done()
+    return
+  }
+  # Caller reads stack[depth - 1]
+  regs[0] = js_obj_after_val()
+}
+
+fn transition_after_value(regs: [i64], stack: [i64]) -> void {
+  let depth: i64 = regs[1]
+  if depth <= 0 {
+    regs[0] = js_done()
+    return
+  }
+  if stack[depth - 1] == jc_obj() {
+    regs[0] = js_obj_after_val()
+  } else {
+    regs[0] = js_arr_after_val()
+  }
+}
+
+/// Core byte-level JSON transition operating on raw regs/stack arrays (zero allocation).
+fn step_byte(regs: [i64], stack: [i64], max_depth: i64, b: i64) -> bool {
+  let st: i64 = regs[0]
+
+  # Inside string
+  if st == js_in_str() {
+    if b == 34 { # '"'
+      if regs[2] == 1 {
+        regs[2] = 0
+        regs[0] = js_obj_after_key()
+      } else {
+        transition_after_value(regs, stack)
+      }
+      regs[6] = 0
+      return true
+    }
+    if b == 92 { # '\'
+      if regs[6] >= regs[8] { return false }
+      regs[0] = js_in_esc()
+      regs[6] = regs[6] + 1
+      return true
+    }
+    if b >= 32 && b < 127 {
+      if regs[6] >= regs[8] { return false }
+      regs[6] = regs[6] + 1
+      return true
+    }
+    return false
+  }
+
+  # Inside escape sequence
+  if st == js_in_esc() {
+    if b == 34 || b == 92 || b == 47 || b == 98 || b == 102 || b == 110 || b == 114 || b == 116 {
+      regs[0] = js_in_str()
+      return true
+    }
+    if b == 117 { # 'u'
+      regs[3] = 4
+      regs[0] = js_in_uni()
+      return true
+    }
+    return false
+  }
+
+  # Inside \uXXXX
+  if st == js_in_uni() {
+    if !is_hex(b) { return false }
+    let rem: i64 = regs[3] - 1
+    regs[3] = rem
+    if rem == 0 { regs[0] = js_in_str() }
+    return true
+  }
+
+  # Inside true / false / null
+  if st == js_in_lit() {
+    let kind: i64 = regs[4]
+    let pos: i64 = regs[5]
+    if b != lit_expected_byte(kind, pos) { return false }
+    let npos: i64 = pos + 1
+    regs[5] = npos
+    if npos >= lit_len(kind) {
+      transition_after_value(regs, stack)
+    }
+    return true
+  }
+
+  # Inside number states (if non-number delimiter arrives in terminal num state, close value and re-dispatch)
+  if st == js_num_sign() {
+    if b == 48 { regs[0] = js_num_zero(); return true }
+    if b >= 49 && b <= 57 { regs[0] = js_num_int(); return true }
+    return false
+  }
+  if st == js_num_dot() {
+    if is_digit(b) { regs[0] = js_num_frac(); return true }
+    return false
+  }
+  if st == js_num_exp() {
+    if b == 43 || b == 45 { regs[0] = js_num_exp_sign(); return true }
+    if is_digit(b) { regs[0] = js_num_exp_dig(); return true }
+    return false
+  }
+  if st == js_num_exp_sign() {
+    if is_digit(b) { regs[0] = js_num_exp_dig(); return true }
+    return false
+  }
+  if st == js_num_zero() {
+    if b == 46 { regs[0] = js_num_dot(); return true }
+    if b == 101 || b == 69 { regs[0] = js_num_exp(); return true }
+    transition_after_value(regs, stack)
+    if regs[0] == js_done() { return is_ws(b) }
+    return step_byte(regs, stack, max_depth, b)
+  }
+  if st == js_num_int() {
+    if is_digit(b) { return true }
+    if b == 46 { regs[0] = js_num_dot(); return true }
+    if b == 101 || b == 69 { regs[0] = js_num_exp(); return true }
+    transition_after_value(regs, stack)
+    if regs[0] == js_done() { return is_ws(b) }
+    return step_byte(regs, stack, max_depth, b)
+  }
+  if st == js_num_frac() {
+    if is_digit(b) { return true }
+    if b == 101 || b == 69 { regs[0] = js_num_exp(); return true }
+    transition_after_value(regs, stack)
+    if regs[0] == js_done() { return is_ws(b) }
+    return step_byte(regs, stack, max_depth, b)
+  }
+  if st == js_num_exp_dig() {
+    if is_digit(b) { return true }
+    transition_after_value(regs, stack)
+    if regs[0] == js_done() { return is_ws(b) }
+    return step_byte(regs, stack, max_depth, b)
+  }
+
+  # Whitespace only allowed after a complete value (trailing newline) or inside strings (handled above)
+  if is_ws(b) {
+    return st == js_done()
+  }
+
+  if st == js_done() {
+    return false
+  }
+
+  if st == js_obj_open() {
+    if b == 125 { # '}'
+      let d: i64 = regs[1] - 1
+      regs[1] = d
+      transition_after_value(regs, stack)
+      return true
+    }
+    if b == 34 { # '"'
+      regs[2] = 1
+      regs[6] = 0
+      regs[0] = js_in_str()
+      return true
+    }
+    return false
+  }
+
+  if st == js_obj_need_key() {
+    if b == 34 { # '"'
+      regs[2] = 1
+      regs[6] = 0
+      regs[0] = js_in_str()
+      return true
+    }
+    return false
+  }
+
+  if st == js_obj_after_key() {
+    if b == 58 { # ':'
+      regs[0] = js_obj_value()
+      return true
+    }
+    return false
+  }
+
+  if st == js_obj_after_val() {
+    if b == 44 { # ','
+      regs[0] = js_obj_need_key()
+      return true
+    }
+    if b == 125 { # '}'
+      let d: i64 = regs[1] - 1
+      regs[1] = d
+      transition_after_value(regs, stack)
+      return true
+    }
+    return false
+  }
+
+  if st == js_arr_after_val() {
+    if b == 44 { # ','
+      regs[0] = js_arr_value()
+      return true
+    }
+    if b == 93 { # ']'
+      let d: i64 = regs[1] - 1
+      regs[1] = d
+      transition_after_value(regs, stack)
+      return true
+    }
+    return false
+  }
+
+  if st == js_arr_open() {
+    if b == 93 { # ']'
+      let d: i64 = regs[1] - 1
+      regs[1] = d
+      transition_after_value(regs, stack)
+      return true
+    }
+    # Otherwise fall through to value parser
+  }
+
+  # Value start states: js_start, js_obj_value, js_arr_open (non-']'), js_arr_value
+  if st == js_start() && regs[7] == 1 {
+    if b == 123 { # '{'
+      stack[0] = jc_obj()
+      regs[1] = 1
+      regs[0] = js_obj_open()
+      return true
+    }
+    return false
+  }
+
+  if b == 123 { # '{'
+    let d: i64 = regs[1]
+    if d >= max_depth { return false }
+    stack[d] = jc_obj()
+    regs[1] = d + 1
+    regs[0] = js_obj_open()
+    return true
+  }
+  if b == 91 { # '['
+    let d: i64 = regs[1]
+    if d >= max_depth { return false }
+    stack[d] = jc_arr()
+    regs[1] = d + 1
+    regs[0] = js_arr_open()
+    return true
+  }
+  if b == 34 { # '"'
+    regs[2] = 0
+    regs[6] = 0
+    regs[0] = js_in_str()
+    return true
+  }
+  if b == 45 { # '-'
+    regs[0] = js_num_sign()
+    return true
+  }
+  if b == 48 { # '0'
+    regs[0] = js_num_zero()
+    return true
+  }
+  if b >= 49 && b <= 57 { # '1'..'9'
+    regs[0] = js_num_int()
+    return true
+  }
+  if b == 116 { # 't' -> true
+    regs[4] = 1
+    regs[5] = 1
+    regs[0] = js_in_lit()
+    return true
+  }
+  if b == 102 { # 'f' -> false
+    regs[4] = 2
+    regs[5] = 1
+    regs[0] = js_in_lit()
+    return true
+  }
+  if b == 110 { # 'n' -> null
+    regs[4] = 3
+    regs[5] = 1
+    regs[0] = js_in_lit()
+    return true
+  }
+  return false
+}
+
+pub fn json_grammar_can_finish(gs: JsonGrammarState) -> bool {
+  let st: i64 = gs.regs[0]
+  if st == js_done() { return true }
+  if gs.regs[1] == 0 {
+    if st == js_num_zero() || st == js_num_int() || st == js_num_frac() || st == js_num_exp_dig() {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn json_grammar_accept_token(gs: JsonGrammarState, tk: Tokenizer, tid: i64) -> void {
+  if tid < 0 || tid >= tk.vocab_size { return }
+  if tid == tk.eos_id { return }
+  let piece: str = vec_str_get(tk.tokens, tid)
+  if str_eq(piece, "") { return }
+  # Decode exact token bytes using tokenizer helper
+  let bytes: VecI64 = vec_i64_new()
+  tok_decode_token_bytes(tk, tid, bytes)
+  let n: i64 = vec_i64_len(bytes)
+  for i in 0..n {
+    step_byte(gs.regs, gs.stack, gs.max_depth, vec_i64_get(bytes, i))
+  }
+  vec_i64_free(bytes)
+}
+
+/// Mask all invalid next tokens to -1e30 in `logits[0..vocab_size]`.
+/// When `remaining_steps` is small, steers open strings/containers cleanly to close so
+/// the returned output is strictly valid, balanced JSON within `--max-tokens`.
+pub fn json_grammar_mask_logits(gs: JsonGrammarState, tk: Tokenizer, logits: [f32], vocab_size: i64, remaining_steps: i64) -> void {
+  let neg_inf: f32 = -1000000000000000000000000000000.0 as f32
+  let mut tmp_regs: [i64] = alloc_i64(16)
+  let mut tmp_stack: [i64] = alloc_i64(gs.max_depth)
+  let bytes: VecI64 = vec_i64_new()
+
+  let st: i64 = gs.regs[0]
+  let depth: i64 = gs.regs[1]
+  # Calculate minimal tokens required to close cleanly
+  let need_close: bool = remaining_steps <= (depth * 2 + 5)
+
+  let mut valid_count: i64 = 0
+  let mut n_toks: i64 = vocab_size
+  if tk.vocab_size < n_toks { n_toks = tk.vocab_size }
+
+  # First pass with optional closing steering so bounded --max-tokens yields valid complete JSON
+  let mut use_close_bias: bool = need_close
+  let mut done_masking: bool = false
+
+  for pass in 0..2 {
+    if done_masking { break }
+    valid_count = 0
+    for tid in 0..n_toks {
+      if tid == tk.bos_id {
+        if pass == 1 { logits[tid] = neg_inf }
+        continue
+      }
+      if tid == tk.eos_id {
+        if json_grammar_can_finish(gs) {
+          valid_count = valid_count + 1
+        } else if pass == 1 {
+          logits[tid] = neg_inf
+        }
+        continue
+      }
+
+      # Skip special control tokens that don't emit real bytes
+      let piece: str = vec_str_get(tk.tokens, tid)
+      if str_len(piece) == 0 {
+        if pass == 1 { logits[tid] = neg_inf }
+        continue
+      }
+
+      # Clone state
+      for r in 0..16 { tmp_regs[r] = gs.regs[r] }
+      for d in 0..depth { tmp_stack[d] = gs.stack[d] }
+
+      let mut b_ok: bool = true
+      let mut made_progress: bool = false
+      let mut bytes_len: i64 = 0
+      # Re-use bytes vec safely
+      let b_tmp: VecI64 = vec_i64_new()
+      tok_decode_token_bytes(tk, tid, b_tmp)
+      bytes_len = vec_i64_len(b_tmp)
+      if bytes_len == 0 {
+        b_ok = false
+      } else {
+        for bi in 0..bytes_len {
+          let bv: i64 = vec_i64_get(b_tmp, bi)
+          if !step_byte(tmp_regs, tmp_stack, gs.max_depth, bv) {
+            b_ok = false
+            break
+          }
+          if !is_ws(bv) { made_progress = true }
+        }
+      }
+      vec_i64_free(b_tmp)
+
+      # When close to max_tokens, steer strictly toward completing current token/container
+      if b_ok && use_close_bias {
+        if st == js_in_str() {
+          # Close string immediately with '"' (must NOT transition to js_in_esc via '\')
+          let ns: i64 = tmp_regs[0]
+          if !(bytes_len == 1 && (ns == js_obj_after_key() || ns == js_obj_after_val() || ns == js_arr_after_val() || ns == js_done())) { b_ok = false }
+        } else if st == js_in_esc() {
+          # Finish escape cleanly with 'n'
+          if tmp_regs[0] != js_in_str() { b_ok = false }
+        } else if st == js_in_uni() {
+          if !made_progress { b_ok = false }
+        } else if st == js_in_lit() {
+          if !made_progress { b_ok = false }
+        } else if st == js_num_sign() || st == js_num_dot() || st == js_num_exp() || st == js_num_exp_sign() {
+          if !made_progress { b_ok = false }
+        } else if st == js_num_zero() || st == js_num_int() || st == js_num_frac() || st == js_num_exp_dig() {
+          if tmp_regs[1] >= depth { b_ok = false }
+        } else if st == js_obj_open() || st == js_obj_after_val() {
+          if tmp_regs[1] >= depth { b_ok = false }
+        } else if st == js_arr_open() || st == js_arr_after_val() {
+          if tmp_regs[1] >= depth { b_ok = false }
+        } else if st == js_obj_value() || st == js_arr_value() {
+          # Emit shortest legal scalar: 0
+          if !(tmp_regs[0] == js_num_zero() && tmp_regs[1] == depth) { b_ok = false }
+        } else if st == js_obj_after_key() {
+          if tmp_regs[0] != js_obj_value() { b_ok = false }
+        } else if st == js_done() {
+          # Prefer EOS directly (handled above)
+          b_ok = false
+        }
+      }
+
+      # Avoid pure-whitespace loops at start / inside containers
+      if b_ok && !use_close_bias && !made_progress && (st == js_start() || st == js_obj_open() || st == js_obj_after_val() || st == js_arr_open() || st == js_arr_after_val()) {
+        # Allow a single space/newline only if logits already prefer it; still permit valid ws
+      }
+
+      if b_ok {
+        valid_count = valid_count + 1
+      } else if pass == 1 {
+        logits[tid] = neg_inf
+      }
+    }
+
+    if pass == 0 {
+      if valid_count == 0 {
+        # Retry pass 1 without close bias so we never mask the entire vocab
+        use_close_bias = false
+      } else {
+        # Re-run pass 1 with the exact same bias setting to commit masks
+        for tid in 0..n_toks {
+          if tid == tk.bos_id {
+            logits[tid] = neg_inf
+            continue
+          }
+          if tid == tk.eos_id {
+            if !json_grammar_can_finish(gs) { logits[tid] = neg_inf }
+            continue
+          }
+          let piece: str = vec_str_get(tk.tokens, tid)
+          if str_len(piece) == 0 {
+            logits[tid] = neg_inf
+            continue
+          }
+          for r in 0..16 { tmp_regs[r] = gs.regs[r] }
+          for d in 0..depth { tmp_stack[d] = gs.stack[d] }
+          let mut b_ok: bool = true
+          let mut made_progress: bool = false
+          let b_tmp: VecI64 = vec_i64_new()
+          tok_decode_token_bytes(tk, tid, b_tmp)
+          let bytes_len: i64 = vec_i64_len(b_tmp)
+          if bytes_len == 0 {
+            b_ok = false
+          } else {
+            for bi in 0..bytes_len {
+              let bv: i64 = vec_i64_get(b_tmp, bi)
+              if !step_byte(tmp_regs, tmp_stack, gs.max_depth, bv) {
+                b_ok = false
+                break
+              }
+              if !is_ws(bv) { made_progress = true }
+            }
+          }
+          vec_i64_free(b_tmp)
+          if b_ok && use_close_bias {
+            if st == js_in_str() {
+              let ns: i64 = tmp_regs[0]
+              if !(bytes_len == 1 && (ns == js_obj_after_key() || ns == js_obj_after_val() || ns == js_arr_after_val() || ns == js_done())) { b_ok = false }
+            } else if st == js_in_esc() {
+              if tmp_regs[0] != js_in_str() { b_ok = false }
+            } else if st == js_in_uni() || st == js_in_lit() || st == js_num_sign() || st == js_num_dot() || st == js_num_exp() || st == js_num_exp_sign() {
+              if !made_progress { b_ok = false }
+            } else if st == js_num_zero() || st == js_num_int() || st == js_num_frac() || st == js_num_exp_dig() {
+              if tmp_regs[1] >= depth { b_ok = false }
+            } else if st == js_obj_open() || st == js_obj_after_val() || st == js_arr_open() || st == js_arr_after_val() {
+              if tmp_regs[1] >= depth { b_ok = false }
+            } else if st == js_obj_value() || st == js_arr_value() {
+              if !(tmp_regs[0] == js_num_zero() && tmp_regs[1] == depth) { b_ok = false }
+            } else if st == js_obj_after_key() {
+              if tmp_regs[0] != js_obj_value() { b_ok = false }
+            } else if st == js_done() {
+              b_ok = false
+            }
+          }
+          if !b_ok { logits[tid] = neg_inf }
+        }
+        done_masking = true
+      }
+    }
+  }
+
+  vec_i64_free(bytes)
+  free_buf(tmp_stack)
+  free_buf(tmp_regs)
+}

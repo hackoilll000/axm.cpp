@@ -1,0 +1,655 @@
+/// AXM.cpp Phase 3 — Zero-Dependency OpenAI-Compatible HTTP/SSE Server (Pure AXM-LANG)
+/// Endpoints:
+///   GET  /health
+///   GET  /v1/models
+///   POST /v1/completions        (JSON & stream:true SSE)
+///   POST /v1/chat/completions   (chat_template, JSON & stream:true SSE, response_format json_object)
+/// Backed by Phase 2 Paged KV-Cache + Automatic Prefix Caching (+ optional JSON grammar masker).
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/gguf.axm"
+import "src/tokenizer.axm"
+import "src/tensor.axm"
+import "src/model.axm"
+import "src/sampler.axm"
+import "src/kv_paged.axm"
+import "src/prefix_cache.axm"
+import "src/flash_attn.axm"
+import "src/scheduler.axm"
+import "src/grammar.axm"
+
+fn send_all(fd: i64, s: str) -> void {
+  axm_ffi_tcp_write_str(fd, s, str_len(s))
+}
+
+fn json_escape_into(sb: StrBuf, s: str) -> void {
+  let n: i64 = str_len(s)
+  for i in 0..n {
+    let b: i64 = axm_ffi_str_byte_at(s, i) & 255
+    if b == 34 {
+      strbuf_push(sb, "\\\"")
+    } else if b == 92 {
+      strbuf_push(sb, "\\\\")
+    } else if b == 10 {
+      strbuf_push(sb, "\\n")
+    } else if b == 13 {
+      strbuf_push(sb, "\\r")
+    } else if b == 9 {
+      strbuf_push(sb, "\\t")
+    } else if b < 32 || b >= 127 {
+      # Emit safe \u00XX for control or raw non-ASCII bytes so JSON stays strictly parseable
+      strbuf_push(sb, "\\u00")
+      let hi: i64 = (b >> 4) & 15
+      let lo: i64 = b & 15
+      if hi < 10 { strbuf_push(sb, axm_ffi_byte_to_str(48 + hi)) }
+      else { strbuf_push(sb, axm_ffi_byte_to_str(97 + hi - 10)) }
+      if lo < 10 { strbuf_push(sb, axm_ffi_byte_to_str(48 + lo)) }
+      else { strbuf_push(sb, axm_ffi_byte_to_str(97 + lo - 10)) }
+    } else {
+      strbuf_push(sb, axm_ffi_byte_to_str(b))
+    }
+  }
+}
+
+fn json_escape(s: str) -> str {
+  let sb: StrBuf = strbuf_with_capacity(str_len(s) + 32)
+  json_escape_into(sb, s)
+  let out: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  return out
+}
+
+fn send_http_json(fd: i64, status_line: str, body: str) -> void {
+  let sb: StrBuf = strbuf_with_capacity(str_len(body) + 192)
+  strbuf_push(sb, "HTTP/1.1 ")
+  strbuf_push(sb, status_line)
+  strbuf_push(sb, "\r\nContent-Type: application/json\r\nContent-Length: ")
+  strbuf_push_i64(sb, str_len(body))
+  strbuf_push(sb, "\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+  strbuf_push(sb, body)
+  let resp: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  send_all(fd, resp)
+}
+
+fn send_sse_headers(fd: i64) -> void {
+  send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+}
+
+fn send_sse_data(fd: i64, payload: str) -> void {
+  let sb: StrBuf = strbuf_with_capacity(str_len(payload) + 16)
+  strbuf_push(sb, "data: ")
+  strbuf_push(sb, payload)
+  strbuf_push(sb, "\n\n")
+  let frame: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  send_all(fd, frame)
+}
+
+fn skip_json_ws(s: str, pos: i64, n: i64) -> i64 {
+  let mut p: i64 = pos
+  while p < n {
+    let c: i64 = axm_ffi_str_byte_at(s, p)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      p = p + 1
+    } else {
+      break
+    }
+  }
+  return p
+}
+
+/// Find byte offset right after `"<key>":` in a JSON object string, or -1 if absent.
+fn json_find_value_start(body: str, key: str) -> i64 {
+  let n: i64 = str_len(body)
+  let sb: StrBuf = strbuf_with_capacity(str_len(key) + 4)
+  strbuf_push(sb, "\"")
+  strbuf_push(sb, key)
+  strbuf_push(sb, "\"")
+  let pat: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  let mut search_from: i64 = 0
+  while search_from < n {
+    let idx: i64 = str_index_of(body, pat, search_from)
+    if idx < 0 { return -1 }
+    let after: i64 = skip_json_ws(body, idx + str_len(pat), n)
+    if after < n && axm_ffi_str_byte_at(body, after) == 58 {
+      return skip_json_ws(body, after + 1, n)
+    }
+    search_from = idx + str_len(pat)
+  }
+  return -1
+}
+
+fn json_read_string_at(body: str, start: i64) -> str {
+  let n: i64 = str_len(body)
+  if start < 0 || start >= n { return "" }
+  if axm_ffi_str_byte_at(body, start) != 34 { return "" }
+  let sb: StrBuf = strbuf_with_capacity(64)
+  let mut p: i64 = start + 1
+  while p < n {
+    let c: i64 = axm_ffi_str_byte_at(body, p)
+    if c == 34 { break }
+    if c == 92 && p + 1 < n {
+      let esc: i64 = axm_ffi_str_byte_at(body, p + 1)
+      if esc == 110 { strbuf_push(sb, "\n") }
+      else if esc == 114 { strbuf_push(sb, "\r") }
+      else if esc == 116 { strbuf_push(sb, "\t") }
+      else { strbuf_push(sb, axm_ffi_byte_to_str(esc)) }
+      p = p + 2
+    } else {
+      strbuf_push(sb, axm_ffi_byte_to_str(c))
+      p = p + 1
+    }
+  }
+  let out: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  return out
+}
+
+fn srv_json_get_str(body: str, key: str, fallback: str) -> str {
+  let vpos: i64 = json_find_value_start(body, key)
+  if vpos < 0 { return fallback }
+  if axm_ffi_str_byte_at(body, vpos) != 34 { return fallback }
+  return json_read_string_at(body, vpos)
+}
+
+fn json_get_bool(body: str, key: str, fallback: bool) -> bool {
+  let vpos: i64 = json_find_value_start(body, key)
+  if vpos < 0 { return fallback }
+  let n: i64 = str_len(body)
+  if vpos + 4 <= n && str_eq(str_substr(body, vpos, vpos + 4), "true") {
+    return true
+  }
+  if vpos + 5 <= n && str_eq(str_substr(body, vpos, vpos + 5), "false") {
+    return false
+  }
+  return fallback
+}
+
+fn json_get_f64(body: str, key: str, fallback: f64) -> f64 {
+  let vpos: i64 = json_find_value_start(body, key)
+  if vpos < 0 { return fallback }
+  let n: i64 = str_len(body)
+  let mut p: i64 = vpos
+  while p < n {
+    let c: i64 = axm_ffi_str_byte_at(body, p)
+    if (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46 || c == 101 || c == 69 {
+      p = p + 1
+    } else {
+      break
+    }
+  }
+  if p == vpos { return fallback }
+  return axm_ffi_str_to_f64(str_substr(body, vpos, p))
+}
+
+fn srv_json_get_i64(body: str, key: str, fallback: i64) -> i64 {
+  let vpos: i64 = json_find_value_start(body, key)
+  if vpos < 0 { return fallback }
+  let n: i64 = str_len(body)
+  let mut p: i64 = vpos
+  while p < n {
+    let c: i64 = axm_ffi_str_byte_at(body, p)
+    if (c >= 48 && c <= 57) || c == 45 {
+      p = p + 1
+    } else {
+      break
+    }
+  }
+  if p == vpos { return fallback }
+  return str_to_i64(str_substr(body, vpos, p))
+}
+
+fn json_wants_json_object(body: str) -> bool {
+  let rf: i64 = json_find_value_start(body, "response_format")
+  if rf < 0 { return false }
+  let sub: str = str_substr(body, rf, str_len(body))
+  let t: str = srv_json_get_str(sub, "type", "")
+  return str_eq(t, "json_object")
+}
+
+/// Extract concatenated chat prompt formatted for the model's architecture / chat template.
+fn extract_chat_prompt(arch_id: i64, body: str) -> str {
+  let mpos: i64 = json_find_value_start(body, "messages")
+  if mpos < 0 {
+    return srv_json_get_str(body, "prompt", "")
+  }
+  let n: i64 = str_len(body)
+  let sb: StrBuf = strbuf_with_capacity(256)
+  let mut cur: i64 = mpos
+  while cur < n {
+    let ridx: i64 = str_index_of(body, "\"role\"", cur)
+    if ridx < 0 { break }
+    let rcolon: i64 = skip_json_ws(body, ridx + 6, n)
+    let mut role: str = "user"
+    if rcolon < n && axm_ffi_str_byte_at(body, rcolon) == 58 {
+      let rval: i64 = skip_json_ws(body, rcolon + 1, n)
+      role = json_read_string_at(body, rval)
+    }
+    let cidx: i64 = str_index_of(body, "\"content\"", ridx)
+    if cidx < 0 { break }
+    let ccolon: i64 = skip_json_ws(body, cidx + 9, n)
+    let mut content: str = ""
+    if ccolon < n && axm_ffi_str_byte_at(body, ccolon) == 58 {
+      let cval: i64 = skip_json_ws(body, ccolon + 1, n)
+      content = json_read_string_at(body, cval)
+    }
+    if arch_id == arch_qwen2() || arch_id == arch_qwen3() {
+      strbuf_push(sb, "<|im_start|>")
+      strbuf_push(sb, role)
+      strbuf_push(sb, "\n")
+      strbuf_push(sb, content)
+      strbuf_push(sb, "<|im_end|>\n")
+    } else if arch_id == arch_gemma() {
+      strbuf_push(sb, "<start_of_turn>")
+      strbuf_push(sb, role)
+      strbuf_push(sb, "\n")
+      strbuf_push(sb, content)
+      strbuf_push(sb, "<end_of_turn>\n")
+    } else {
+      strbuf_push(sb, "<|start_header_id|>")
+      strbuf_push(sb, role)
+      strbuf_push(sb, "<|end_header_id|>\n\n")
+      strbuf_push(sb, content)
+      strbuf_push(sb, "<|eot_id|>")
+    }
+    cur = cidx + 9
+  }
+  if arch_id == arch_qwen2() || arch_id == arch_qwen3() {
+    strbuf_push(sb, "<|im_start|>assistant\n")
+  } else if arch_id == arch_gemma() {
+    strbuf_push(sb, "<start_of_turn>model\n")
+  } else {
+    strbuf_push(sb, "<|start_header_id|>assistant<|end_header_id|>\n\n")
+  }
+  let out: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  return out
+}
+
+fn find_header_body_split(req: str) -> i64 {
+  let crlf: i64 = str_index_of(req, "\r\n\r\n", 0)
+  if crlf >= 0 { return crlf + 4 }
+  let lf: i64 = str_index_of(req, "\n\n", 0)
+  if lf >= 0 { return lf + 2 }
+  return -1
+}
+
+fn extract_method(req: str) -> str {
+  let sp: i64 = str_index_of(req, " ", 0)
+  if sp <= 0 { return "" }
+  return str_substr(req, 0, sp)
+}
+
+fn extract_path(req: str) -> str {
+  let sp1: i64 = str_index_of(req, " ", 0)
+  if sp1 < 0 { return "" }
+  let sp2: i64 = str_index_of(req, " ", sp1 + 1)
+  if sp2 <= sp1 { return "" }
+  let raw_p: str = str_substr(req, sp1 + 1, sp2)
+  let qm: i64 = str_index_of(raw_p, "?", 0)
+  if qm >= 0 {
+    return str_substr(raw_p, 0, qm)
+  }
+  return raw_p
+}
+
+fn decode_token_str_safe(tk: Tokenizer, tid: i64) -> str {
+  let bv: VecI64 = vec_i64_new()
+  tok_decode_token_bytes(tk, tid, bv)
+  let n: i64 = vec_i64_len(bv)
+  let sb: StrBuf = strbuf_with_capacity(n + 4)
+  for i in 0..n {
+    strbuf_push(sb, axm_ffi_byte_to_str(vec_i64_get(bv, i)))
+  }
+  vec_i64_free(bv)
+  let out: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  return out
+}
+
+fn serve_generate_response(
+  fd: i64,
+  m: TransformerModel,
+  g: GgufModel,
+  tk: Tokenizer,
+  pool: PagedKvPool,
+  pc: PrefixCache,
+  ws: BatchWorkspace,
+  model_id: str,
+  is_chat: bool,
+  prompt: str,
+  max_tokens: i64,
+  scfg: SamplerConfig,
+  seed: u64,
+  stream: bool,
+  use_json: bool,
+  req_num: i64
+) -> void {
+  let prompt_ids: VecI64 = vec_i64_new()
+  tok_encode(tk, prompt, true, prompt_ids)
+  let mut plen: i64 = vec_i64_len(prompt_ids)
+  if plen == 0 {
+    if tk.bos_id >= 0 { vec_i64_push(prompt_ids, tk.bos_id) } else { vec_i64_push(prompt_ids, 0) }
+    plen = 1
+  }
+  if plen >= m.ctx_size { plen = m.ctx_size - 1 }
+
+  let table_stride: i64 = (m.ctx_size + 15) / 16 + 1
+  let bt: [i64] = alloc_i64(table_stride)
+  for i in 0..table_stride { bt[i] = -1 }
+
+  let p_arr: [i64] = alloc_i64(plen)
+  for i in 0..plen { p_arr[i] = vec_i64_get(prompt_ids, i) }
+
+  let matched: i64 = prefix_match_and_attach(pc, pool, bt, 0, p_arr, plen)
+  let mut parent_h: u64 = 0
+  for bi in 0..(matched / 16) {
+    parent_h = prefix_hash_block(parent_h, p_arr, bi * 16)
+  }
+
+  let s_tok: [i64] = alloc_i64(1)
+  let s_pos: [i64] = alloc_i64(1)
+  let s_idx: [i64] = alloc_i64(1)
+  let s_wb: [i64] = alloc_i64(1)
+  s_idx[0] = 0
+
+  let seq_tokens: [i64] = alloc_i64(m.ctx_size + 1)
+  for i in 0..plen { seq_tokens[i] = p_arr[i] }
+
+  for pos in matched..plen {
+    s_tok[0] = seq_tokens[pos]
+    s_pos[0] = pos
+    if !batch_forward_step(m, g, pool, pc, ws, 1, s_tok, s_pos, bt, table_stride, s_idx, s_wb) {
+      kv_release_seq(pool, bt, 0, table_stride)
+      free_buf(seq_tokens)
+      free_buf(s_wb)
+      free_buf(s_idx)
+      free_buf(s_pos)
+      free_buf(s_tok)
+      free_buf(p_arr)
+      free_buf(bt)
+      vec_i64_free(prompt_ids)
+      send_http_json(fd, "503 Service Unavailable", "{\"error\":{\"message\":\"KV cache pool exhausted\"}}")
+      return
+    }
+    if (pos % 16) == 15 {
+      let tb: [i64] = alloc_i64(16)
+      for k in 0..16 { tb[k] = seq_tokens[pos - 15 + k] }
+      parent_h = prefix_commit_completed_block(pc, pool, s_wb[0], parent_h, tb, 0)
+      free_buf(tb)
+    }
+  }
+
+  let esc_model: str = json_escape(model_id)
+  let id_sb: StrBuf = strbuf_with_capacity(32)
+  if is_chat { strbuf_push(id_sb, "chatcmpl-axm-") } else { strbuf_push(id_sb, "cmpl-axm-") }
+  strbuf_push_i64(id_sb, req_num)
+  let req_id: str = strbuf_finish(id_sb)
+  strbuf_free(id_sb)
+
+  if stream {
+    send_sse_headers(fd)
+  }
+
+  let seed_box: [u64] = alloc_i64(1) as [u64]
+  seed_box[0] = seed
+  if seed_box[0] == 0 { seed_box[0] = 0x9E3779B97F4A7C15 }
+  let history: VecI64 = vec_i64_new()
+  for i in 0..plen { vec_i64_push(history, p_arr[i]) }
+  let gs: JsonGrammarState = json_grammar_new(8)
+  let logits_tmp: [f32] = alloc_f32(m.vocab_size)
+  let out_sb: StrBuf = strbuf_with_capacity(256)
+
+  let mut cur_pos: i64 = plen
+  let mut comp_toks: i64 = 0
+  let mut mt: i64 = max_tokens
+  if mt <= 0 { mt = 16 }
+  if mt > 512 { mt = 512 }
+
+  for step in 0..mt {
+    for vi in 0..m.vocab_size { logits_tmp[vi] = ws.logits[vi] }
+    if use_json {
+      json_grammar_mask_logits(gs, tk, logits_tmp, m.vocab_size, mt - step)
+    }
+    let nxt: i64 = sample_token(logits_tmp, m.vocab_size, scfg, seed_box, history, ws.probs, ws.idxs)
+    if use_json {
+      json_grammar_accept_token(gs, tk, nxt)
+    }
+    vec_i64_push(history, nxt)
+    if tok_is_stop_token(tk, nxt) {
+      break
+    }
+    let piece: str = decode_token_str_safe(tk, nxt)
+    let esc_piece: str = json_escape(piece)
+    strbuf_push(out_sb, piece)
+    comp_toks = comp_toks + 1
+
+    if stream {
+      let chunk_sb: StrBuf = strbuf_with_capacity(str_len(esc_piece) + 192)
+      if is_chat {
+        strbuf_push(chunk_sb, "{\"id\":\"")
+        strbuf_push(chunk_sb, req_id)
+        strbuf_push(chunk_sb, "\",\"object\":\"chat.completion.chunk\",\"model\":\"")
+        strbuf_push(chunk_sb, esc_model)
+        strbuf_push(chunk_sb, "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"")
+        strbuf_push(chunk_sb, esc_piece)
+        strbuf_push(chunk_sb, "\"},\"finish_reason\":null}]}")
+      } else {
+        strbuf_push(chunk_sb, "{\"id\":\"")
+        strbuf_push(chunk_sb, req_id)
+        strbuf_push(chunk_sb, "\",\"object\":\"text_completion\",\"model\":\"")
+        strbuf_push(chunk_sb, esc_model)
+        strbuf_push(chunk_sb, "\",\"choices\":[{\"index\":0,\"text\":\"")
+        strbuf_push(chunk_sb, esc_piece)
+        strbuf_push(chunk_sb, "\",\"finish_reason\":null}]}")
+      }
+      let cstr: str = strbuf_finish(chunk_sb)
+      strbuf_free(chunk_sb)
+      send_sse_data(fd, cstr)
+    }
+
+    if step + 1 < mt && cur_pos < m.ctx_size {
+      seq_tokens[cur_pos] = nxt
+      s_tok[0] = nxt
+      s_pos[0] = cur_pos
+      if !batch_forward_step(m, g, pool, pc, ws, 1, s_tok, s_pos, bt, table_stride, s_idx, s_wb) {
+        break
+      }
+      if (cur_pos % 16) == 15 {
+        let tb: [i64] = alloc_i64(16)
+        for k in 0..16 { tb[k] = seq_tokens[cur_pos - 15 + k] }
+        parent_h = prefix_commit_completed_block(pc, pool, s_wb[0], parent_h, tb, 0)
+        free_buf(tb)
+      }
+      cur_pos = cur_pos + 1
+    }
+  }
+
+  let full_text: str = strbuf_finish(out_sb)
+  strbuf_free(out_sb)
+
+  if stream {
+    let stop_sb: StrBuf = strbuf_with_capacity(192)
+    if is_chat {
+      strbuf_push(stop_sb, "{\"id\":\"")
+      strbuf_push(stop_sb, req_id)
+      strbuf_push(stop_sb, "\",\"object\":\"chat.completion.chunk\",\"model\":\"")
+      strbuf_push(stop_sb, esc_model)
+      strbuf_push(stop_sb, "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}")
+    } else {
+      strbuf_push(stop_sb, "{\"id\":\"")
+      strbuf_push(stop_sb, req_id)
+      strbuf_push(stop_sb, "\",\"object\":\"text_completion\",\"model\":\"")
+      strbuf_push(stop_sb, esc_model)
+      strbuf_push(stop_sb, "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}")
+    }
+    let sstr: str = strbuf_finish(stop_sb)
+    strbuf_free(stop_sb)
+    send_sse_data(fd, sstr)
+    send_sse_data(fd, "[DONE]")
+  } else {
+    let esc_text: str = json_escape(full_text)
+    let rsb: StrBuf = strbuf_with_capacity(str_len(esc_text) + 320)
+    if is_chat {
+      strbuf_push(rsb, "{\"id\":\"")
+      strbuf_push(rsb, req_id)
+      strbuf_push(rsb, "\",\"object\":\"chat.completion\",\"model\":\"")
+      strbuf_push(rsb, esc_model)
+      strbuf_push(rsb, "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
+      strbuf_push(rsb, esc_text)
+      strbuf_push(rsb, "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+      strbuf_push_i64(rsb, plen)
+      strbuf_push(rsb, ",\"completion_tokens\":")
+      strbuf_push_i64(rsb, comp_toks)
+      strbuf_push(rsb, ",\"total_tokens\":")
+      strbuf_push_i64(rsb, plen + comp_toks)
+      strbuf_push(rsb, "}}")
+    } else {
+      strbuf_push(rsb, "{\"id\":\"")
+      strbuf_push(rsb, req_id)
+      strbuf_push(rsb, "\",\"object\":\"text_completion\",\"model\":\"")
+      strbuf_push(rsb, esc_model)
+      strbuf_push(rsb, "\",\"choices\":[{\"index\":0,\"text\":\"")
+      strbuf_push(rsb, esc_text)
+      strbuf_push(rsb, "\",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+      strbuf_push_i64(rsb, plen)
+      strbuf_push(rsb, ",\"completion_tokens\":")
+      strbuf_push_i64(rsb, comp_toks)
+      strbuf_push(rsb, ",\"total_tokens\":")
+      strbuf_push_i64(rsb, plen + comp_toks)
+      strbuf_push(rsb, "}}")
+    }
+    let body: str = strbuf_finish(rsb)
+    strbuf_free(rsb)
+    send_http_json(fd, "200 OK", body)
+  }
+
+  kv_release_seq(pool, bt, 0, table_stride)
+  free_buf(logits_tmp)
+  json_grammar_free(gs)
+  vec_i64_free(history)
+  free_buf(seed_box)
+  free_buf(seq_tokens)
+  free_buf(s_wb)
+  free_buf(s_idx)
+  free_buf(s_pos)
+  free_buf(s_tok)
+  free_buf(p_arr)
+  free_buf(bt)
+  vec_i64_free(prompt_ids)
+}
+
+/// Start the native TCP OpenAI-compatible HTTP/SSE server loop.
+pub fn run_http_server(
+  m: TransformerModel,
+  g: GgufModel,
+  tk: Tokenizer,
+  pool: PagedKvPool,
+  pc: PrefixCache,
+  host: str,
+  port: i64,
+  agents_max: i64,
+  default_max_tokens: i64,
+  default_seed: u64,
+  has_draft: bool
+) -> i32 {
+  axm_ffi_signal_setup()
+  let lfd: i64 = axm_ffi_tcp_listen(host, port)
+  if lfd < 0 {
+    sys_eprintln("error: failed to bind TCP socket for axmcpp serve")
+    return 1
+  }
+
+  let mut model_id: str = g.model_name
+  if str_eq(model_id, "") { model_id = g.arch }
+  if str_eq(model_id, "") { model_id = "axmcpp-model" }
+  let esc_model: str = json_escape(model_id)
+
+  io.print("AXM.cpp OpenAI server listening on http://{host}:{port} (model={model_id}, agents_max={agents_max}, prefix_cache=true, speculative={has_draft})")
+  axm_ffi_stdout_flush()
+
+  let ws: BatchWorkspace = batch_ws_new(m, 1)
+  let mut req_num: i64 = 1
+
+  while axm_ffi_should_stop() == 0 {
+    let cfd: i64 = axm_ffi_tcp_accept(lfd)
+    if cfd < 0 {
+      if axm_ffi_should_stop() != 0 { break }
+      continue
+    }
+    let req: str = axm_ffi_tcp_read_http(cfd)
+    if str_len(req) == 0 {
+      axm_ffi_tcp_close(cfd)
+      continue
+    }
+    let method: str = extract_method(req)
+    let path: str = extract_path(req)
+    let bpos: i64 = find_header_body_split(req)
+    let mut body: str = ""
+    if bpos >= 0 && bpos < str_len(req) {
+      body = str_substr(req, bpos, str_len(req))
+    }
+
+    if str_eq(method, "OPTIONS") {
+      send_all(cfd, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n")
+    } else if str_eq(method, "GET") && str_eq(path, "/health") {
+      let hsb: StrBuf = strbuf_with_capacity(192)
+      strbuf_push(hsb, "{\"status\":\"ok\",\"model\":\"")
+      strbuf_push(hsb, esc_model)
+      strbuf_push(hsb, "\",\"agents_max\":")
+      strbuf_push_i64(hsb, agents_max)
+      strbuf_push(hsb, ",\"prefix_cache_enabled\":true,\"prefix_blocks_hit\":")
+      strbuf_push_i64(hsb, pool.state[7])
+      strbuf_push(hsb, "}")
+      let hbody: str = strbuf_finish(hsb)
+      strbuf_free(hsb)
+      send_http_json(cfd, "200 OK", hbody)
+    } else if str_eq(method, "GET") && str_eq(path, "/v1/models") {
+      let msb: StrBuf = strbuf_with_capacity(192)
+      strbuf_push(msb, "{\"object\":\"list\",\"data\":[{\"id\":\"")
+      strbuf_push(msb, esc_model)
+      strbuf_push(msb, "\",\"object\":\"model\",\"owned_by\":\"axmcpp\"}]}")
+      let mbody: str = strbuf_finish(msb)
+      strbuf_free(msb)
+      send_http_json(cfd, "200 OK", mbody)
+    } else if str_eq(method, "POST") && (str_eq(path, "/v1/completions") || str_eq(path, "/v1/chat/completions")) {
+      let is_chat: bool = str_eq(path, "/v1/chat/completions")
+      let mut prompt: str = ""
+      if is_chat {
+        prompt = extract_chat_prompt(m.arch_id, body)
+      } else {
+        prompt = srv_json_get_str(body, "prompt", "")
+      }
+      let stream: bool = json_get_bool(body, "stream", false)
+      let req_temp: f32 = json_get_f64(body, "temperature", 0.0) as f32
+      let req_top_p: f32 = json_get_f64(body, "top_p", 0.95) as f32
+      let req_max_tok: i64 = srv_json_get_i64(body, "max_tokens", default_max_tokens)
+      let req_seed_i64: i64 = srv_json_get_i64(body, "seed", default_seed as i64)
+      let use_json: bool = json_wants_json_object(body)
+      let scfg = SamplerConfig {
+        temperature: req_temp,
+        top_k: 40,
+        top_p: req_top_p,
+        min_p: 0.05 as f32,
+        repeat_penalty: 1.0 as f32,
+        repeat_window: 64,
+      }
+      serve_generate_response(
+        cfd, m, g, tk, pool, pc, ws, model_id, is_chat, prompt,
+        req_max_tok, scfg, req_seed_i64 as u64, stream, use_json, req_num
+      )
+      req_num = req_num + 1
+    } else {
+      send_http_json(cfd, "404 Not Found", "{\"error\":{\"message\":\"Not found\"}}")
+    }
+
+    axm_ffi_tcp_close(cfd)
+  }
+
+  axm_ffi_tcp_close(lfd)
+  batch_ws_free(ws)
+  return 0
+}

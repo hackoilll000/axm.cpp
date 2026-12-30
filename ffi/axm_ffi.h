@@ -43,6 +43,23 @@ const char *axm_ffi_stdin_line(void);
 int64_t     axm_ffi_write_f32_file(const char *path, const float *data, int64_t count);
 void        axm_ffi_set_threads(int64_t n);
 
+/* Minimal POSIX TCP socket & signal shim for zero-dependency HTTP/SSE server */
+void        axm_ffi_signal_setup(void);
+int64_t     axm_ffi_should_stop(void);
+int64_t     axm_ffi_tcp_listen(const char *host, int64_t port);
+int64_t     axm_ffi_tcp_accept(int64_t listen_fd);
+const char *axm_ffi_tcp_read_http(int64_t fd);
+int64_t     axm_ffi_tcp_write_str(int64_t fd, const char *s, int64_t len);
+void        axm_ffi_tcp_close(int64_t fd);
+
+/* Decoupled dynamic WebGPU bridge (ffi/wgpu_bridge.c) */
+int64_t     axm_ffi_wgpu_init(int64_t requested_layers, int64_t total_layers);
+int64_t     axm_ffi_wgpu_is_ready(void);
+int64_t     axm_ffi_wgpu_active_layers(void);
+const char *axm_ffi_wgpu_status(void);
+int64_t     axm_ffi_wgpu_dispatch_layer(int64_t layer_idx, int64_t dim, int64_t hidden_dim);
+void        axm_ffi_wgpu_shutdown(void);
+
 #ifdef __cplusplus
 }
 #endif

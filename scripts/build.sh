@@ -18,17 +18,21 @@ fi
 
 mkdir -p build
 
-echo "[1/3] Compiling minimal C11 FFI shim (ffi/axm_ffi.c)..."
+echo "[1/3] Compiling minimal C11 FFI shim (ffi/axm_ffi.c + ffi/wgpu_bridge.c)..."
 gcc -std=c11 -O3 -march=native -flto -fopenmp -Wall -Wextra -Werror -DNDEBUG \
   -c ffi/axm_ffi.c -o build/axm_ffi.o
+gcc -std=c11 -O3 -march=native -flto -Wall -Wextra -Werror -DNDEBUG \
+  -c ffi/wgpu_bridge.c -o build/wgpu_bridge.o
 
 echo "[2/3] Compiling AXM.cpp (src/main.axm) with $("$AXMC_BIN" version)..."
 "$AXMC_BIN" build src/main.axm \
   --target=c11 \
   --release \
   --link=build/axm_ffi.o \
+  --link=build/wgpu_bridge.o \
   --link=-fopenmp \
   --link=-lm \
+  --link=-ldl \
   --toml=axm.toml \
   --out=build/axmcpp
 

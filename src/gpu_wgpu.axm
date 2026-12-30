@@ -1,0 +1,61 @@
+/// AXM.cpp Phase 3 — Unified WebGPU Compute Backend Wrapper (Pure AXM-LANG)
+/// Decoupled from GPU drivers via dynamic dlopen/LoadLibrary in ffi/wgpu_bridge.c.
+/// Targets Vulkan, Metal, DirectX 12, and GLES 3.1 using shaders/*.wgsl.
+/// Gracefully falls back to multi-core CPU SIMD when no GPU or libwgpu_native is present.
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+
+pub struct GpuBackend {
+  enabled: bool,
+  requested_layers: i64,
+  active_layers: i64,
+  status: str,
+}
+
+/// Parse `--gpu-layers` argument: integer N or "all" (returns large sentinel 999999).
+pub fn parse_gpu_layers(val: str) -> i64 {
+  if str_eq(val, "all") || str_eq(val, "ALL") {
+    return 999999
+  }
+  let n: i64 = str_to_i64(val)
+  if n < 0 { return 0 }
+  return n
+}
+
+/// Initialize optional WebGPU backend; emits clear status line on fallback or activation.
+pub fn gpu_backend_init(requested_layers: i64, total_layers: i64) -> GpuBackend {
+  if requested_layers <= 0 {
+    return GpuBackend {
+      enabled: false,
+      requested_layers: 0,
+      active_layers: 0,
+      status: "CPU SIMD",
+    }
+  }
+  let ok: i64 = axm_ffi_wgpu_init(requested_layers, total_layers)
+  let st: str = axm_ffi_wgpu_status()
+  if ok == 1 {
+    let act: i64 = axm_ffi_wgpu_active_layers()
+    io.print("[gpu] {st}")
+    return GpuBackend {
+      enabled: true,
+      requested_layers: requested_layers,
+      active_layers: act,
+      status: st,
+    }
+  }
+  io.print("[gpu] {st}")
+  return GpuBackend {
+    enabled: false,
+    requested_layers: requested_layers,
+    active_layers: 0,
+    status: st,
+  }
+}
+
+pub fn gpu_backend_shutdown(gb: GpuBackend) -> void {
+  if gb.enabled {
+    axm_ffi_wgpu_shutdown()
+  }
+}

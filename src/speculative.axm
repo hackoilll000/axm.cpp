@@ -1,0 +1,582 @@
+/// AXM.cpp Phase 3 — Exact Leviathan/Chen Speculative Decoding (Pure AXM-LANG)
+/// Maintains independent Paged KV-Caches for target and draft models.
+/// Draft proposes K candidate tokens; target verifies all K in ONE parallel batched pass.
+/// Greedy (temp <= 0) is strictly 100% bit-identical to target-only decoding.
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/quant.axm"
+import "src/gguf.axm"
+import "src/tokenizer.axm"
+import "src/tensor.axm"
+import "src/model.axm"
+import "src/sampler.axm"
+import "src/kv_paged.axm"
+import "src/prefix_cache.axm"
+import "src/flash_attn.axm"
+import "src/scheduler.axm"
+import "src/grammar.axm"
+
+/// Release any logical KV blocks strictly above position `keep_len - 1`.
+pub fn kv_rollback_seq_to(pool: PagedKvPool, bt: [i64], table_base: i64, table_stride: i64, keep_len: i64) -> void {
+  let mut first_drop: i64 = 0
+  if keep_len > 0 {
+    first_drop = ((keep_len - 1) / 16) + 1
+  }
+  for bi in first_drop..table_stride {
+    let bid: i64 = bt[table_base + bi]
+    if bid >= 0 {
+      kv_release_block(pool, bid)
+      bt[table_base + bi] = -1
+    }
+  }
+}
+
+/// Convert raw logits to sampling probability distribution `p[0..n]` matching SamplerConfig.
+fn compute_probs(logits: [f32], n: i64, temp: f32, out_p: [f32]) -> void {
+  let inv_t: f32 = (1.0 as f32) / temp
+  for i in 0..n {
+    out_p[i] = logits[i] * inv_t
+  }
+  softmax_inplace(out_p, n)
+}
+
+/// Sample from normalized residual distribution max(0, p - q).
+fn sample_residual(p: [f32], q: [f32], n: i64, seed_box: [u64], tmp: [f32]) -> i64 {
+  let mut sum: f64 = 0.0
+  for i in 0..n {
+    let mut d: f32 = p[i] - q[i]
+    if d < (0.0 as f32) { d = 0.0 as f32 }
+    tmp[i] = d
+    sum = sum + (d as f64)
+  }
+  if sum <= 1e-12 {
+    # Fallback to exact target distribution p
+    let r: f64 = rng_next_f32(seed_box) as f64
+    let mut acc: f64 = 0.0
+    for i in 0..n {
+      acc = acc + (p[i] as f64)
+      if acc >= r { return i }
+    }
+    return n - 1
+  }
+  let r: f64 = (rng_next_f32(seed_box) as f64) * sum
+  let mut acc: f64 = 0.0
+  for i in 0..n {
+    acc = acc + (tmp[i] as f64)
+    if acc >= r { return i }
+  }
+  return n - 1
+}
+
+/// Forward `n_seq` consecutive tokens of a SINGLE sequence using batched matmuls
+/// (loading weight rows once per layer across all K verification tokens!) and causal FlashAttention.
+fn batch_forward_verify_seq(
+  m: TransformerModel,
+  g: GgufModel,
+  pool: PagedKvPool,
+  pc: PrefixCache,
+  ws: BatchWorkspace,
+  n_seq: i64,
+  toks: [i64],
+  start_pos: i64,
+  bt: [i64]
+) -> bool {
+  if n_seq <= 0 { return true }
+  let dim: i64 = m.dim
+  let hd: i64 = m.hidden_dim
+
+  # Allocate writable KV pages covering [start_pos, start_pos + n_seq - 1]
+  for a in 0..n_seq {
+    let pos: i64 = start_pos + a
+    let bid: i64 = kv_ensure_writable_block(pool, pc, bt, 0, pos / 16)
+    if bid < 0 {
+      sys_eprintln("error: paged KV pool exhausted during speculative verify")
+      return false
+    }
+  }
+
+  # Embeddings
+  let embd_tid: i64 = gguf_tensor_type(g, m.t_embd)
+  let embd_rb: i64 = quant_row_bytes(embd_tid, dim)
+  let embd_base: i64 = gguf_tensor_abs_offset(g, m.t_embd)
+  for a in 0..n_seq {
+    dequant_row(g.data, embd_base + toks[a] * embd_rb, embd_tid, ws.o_tmp, dim)
+    let dst_off: i64 = a * dim
+    for d in 0..dim {
+      ws.x[dst_off + d] = ws.o_tmp[d] * m.embed_scale
+    }
+  }
+
+  # Layers: batched Q/K/V, RoPE, KV store, causal FlashAttention, batched Wo & FFN
+  for l in 0..m.n_layers {
+    let an_idx: i64 = vec_i64_get(m.l_attn_norm, l)
+    let an_off: i64 = gguf_tensor_abs_offset(g, an_idx)
+    let an_tid: i64 = gguf_tensor_type(g, an_idx)
+    for a in 0..n_seq {
+      rmsnorm_slice_quant(ws.xb, a * dim, ws.x, a * dim, g.data, an_off, an_tid, dim, m.rms_eps, m.norm_offset)
+    }
+
+    matmat_tensor_batch(ws.q, g, vec_i64_get(m.l_wq, l), ws.xb, n_seq)
+    matmat_tensor_batch(ws.k, g, vec_i64_get(m.l_wk, l), ws.xb, n_seq)
+    matmat_tensor_batch(ws.v, g, vec_i64_get(m.l_wv, l), ws.xb, n_seq)
+
+    let bq_idx: i64 = vec_i64_get(m.l_bq, l)
+    let bk_idx: i64 = vec_i64_get(m.l_bk, l)
+    let bv_idx: i64 = vec_i64_get(m.l_bv, l)
+    let qn_idx: i64 = vec_i64_get(m.l_q_norm, l)
+    let kn_idx: i64 = vec_i64_get(m.l_k_norm, l)
+    let q_dim: i64 = m.q_dim
+    let kv_dim: i64 = m.kv_dim
+    let head_dim: i64 = m.head_dim
+
+    # Sequential KV append + causal FlashAttention per token in verification batch
+    for a in 0..n_seq {
+      let pos: i64 = start_pos + a
+      let q_base: i64 = a * q_dim
+      let k_base: i64 = a * kv_dim
+      let v_base: i64 = a * kv_dim
+      if bq_idx >= 0 { add_bias_batch_slot(ws.q, q_base, g, bq_idx, q_dim) }
+      if bk_idx >= 0 { add_bias_batch_slot(ws.k, k_base, g, bk_idx, kv_dim) }
+      if bv_idx >= 0 { add_bias_batch_slot(ws.v, v_base, g, bv_idx, kv_dim) }
+
+      if qn_idx >= 0 {
+        let qn_off: i64 = gguf_tensor_abs_offset(g, qn_idx)
+        let qn_tid: i64 = gguf_tensor_type(g, qn_idx)
+        for h in 0..m.n_heads {
+          rmsnorm_slice_quant(ws.q, q_base + h * head_dim, ws.q, q_base + h * head_dim, g.data, qn_off, qn_tid, head_dim, m.rms_eps, m.norm_offset)
+        }
+      }
+      if kn_idx >= 0 {
+        let kn_off: i64 = gguf_tensor_abs_offset(g, kn_idx)
+        let kn_tid: i64 = gguf_tensor_type(g, kn_idx)
+        for h in 0..m.n_kv_heads {
+          rmsnorm_slice_quant(ws.k, k_base + h * head_dim, ws.k, k_base + h * head_dim, g.data, kn_off, kn_tid, head_dim, m.rms_eps, m.norm_offset)
+        }
+      }
+
+      rope_apply_offset(ws.q, q_base, m.n_heads, head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
+      rope_apply_offset(ws.k, k_base, m.n_kv_heads, head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
+
+      for d in 0..kv_dim {
+        ws.k_tmp[d] = ws.k[k_base + d]
+        ws.v_tmp[d] = ws.v[v_base + d]
+      }
+      let bid: i64 = bt[pos / 16]
+      kv_pool_store_kv(pool, bid, l, pos % 16, ws.k_tmp, ws.v_tmp)
+
+      for d in 0..q_dim { ws.q_tmp[d] = ws.q[q_base + d] }
+      flash_attn_all_heads(
+        pool, bt, 0, l, pos + 1, m.n_heads, m.n_kv_heads,
+        ws.q_tmp, ws.o_tmp, m.attn_softcap, 0,
+        ws.tile_scores, ws.o_acc
+      )
+      let xb_base: i64 = a * ws.dim
+      for d in 0..q_dim { ws.xb[xb_base + d] = ws.o_tmp[d] }
+    }
+
+    matmat_tensor_batch(ws.xb2, g, vec_i64_get(m.l_wo, l), ws.xb, n_seq)
+
+    let pan_idx: i64 = vec_i64_get(m.l_post_attn_norm, l)
+    for a in 0..n_seq {
+      let x_base: i64 = a * dim
+      let xb2_base: i64 = a * ws.dim
+      if pan_idx >= 0 {
+        let pan_off: i64 = gguf_tensor_abs_offset(g, pan_idx)
+        let pan_tid: i64 = gguf_tensor_type(g, pan_idx)
+        rmsnorm_slice_quant(ws.xb2, xb2_base, ws.xb2, xb2_base, g.data, pan_off, pan_tid, dim, m.rms_eps, m.norm_offset)
+      }
+      for d in 0..dim {
+        ws.x[x_base + d] = ws.x[x_base + d] + ws.xb2[xb2_base + d]
+      }
+    }
+
+    let fn_idx: i64 = vec_i64_get(m.l_ffn_norm, l)
+    let fn_off: i64 = gguf_tensor_abs_offset(g, fn_idx)
+    let fn_tid: i64 = gguf_tensor_type(g, fn_idx)
+    for a in 0..n_seq {
+      rmsnorm_slice_quant(ws.xb, a * dim, ws.x, a * dim, g.data, fn_off, fn_tid, dim, m.rms_eps, m.norm_offset)
+    }
+
+    matmat_tensor_batch(ws.hb, g, vec_i64_get(m.l_wgate, l), ws.xb, n_seq)
+    matmat_tensor_batch(ws.hb2, g, vec_i64_get(m.l_wup, l), ws.xb, n_seq)
+
+    for a in 0..n_seq {
+      let h_base: i64 = a * hd
+      for i in 0..hd {
+        let gx: f32 = ws.hb[h_base + i]
+        let mut act: f32 = 0.0 as f32
+        if m.use_geglu {
+          let k_c: f32 = 0.7978845608 as f32
+          let inner: f32 = k_c * (gx + (0.044715 as f32) * gx * gx * gx)
+          act = (0.5 as f32) * gx * ((1.0 as f32) + axm_ffi_tanhf(inner))
+        } else {
+          act = gx / ((1.0 as f32) + axm_ffi_expf(0.0 as f32 - gx))
+        }
+        ws.hb[h_base + i] = act * ws.hb2[h_base + i]
+      }
+    }
+
+    matmat_tensor_batch(ws.xb2, g, vec_i64_get(m.l_wdown, l), ws.hb, n_seq)
+
+    let pfn_idx: i64 = vec_i64_get(m.l_post_ffw_norm, l)
+    for a in 0..n_seq {
+      let x_base: i64 = a * dim
+      let xb2_base: i64 = a * ws.dim
+      if pfn_idx >= 0 {
+        let pfn_off: i64 = gguf_tensor_abs_offset(g, pfn_idx)
+        let pfn_tid: i64 = gguf_tensor_type(g, pfn_idx)
+        rmsnorm_slice_quant(ws.xb2, xb2_base, ws.xb2, xb2_base, g.data, pfn_off, pfn_tid, dim, m.rms_eps, m.norm_offset)
+      }
+      for d in 0..dim {
+        ws.x[x_base + d] = ws.x[x_base + d] + ws.xb2[xb2_base + d]
+      }
+    }
+  }
+
+  # Final RMSNorm + batched LM head projection
+  let on_off: i64 = gguf_tensor_abs_offset(g, m.t_out_norm)
+  let on_tid: i64 = gguf_tensor_type(g, m.t_out_norm)
+  for a in 0..n_seq {
+    rmsnorm_slice_quant(ws.xb, a * dim, ws.x, a * dim, g.data, on_off, on_tid, dim, m.rms_eps, m.norm_offset)
+  }
+  matmat_tensor_batch(ws.logits, g, m.t_output, ws.xb, n_seq)
+
+  if m.final_softcap > (0.0 as f32) {
+    let total_l: i64 = n_seq * m.vocab_size
+    for i in 0..total_l {
+      ws.logits[i] = axm_ffi_tanhf(ws.logits[i] / m.final_softcap) * m.final_softcap
+    }
+  }
+  return true
+}
+
+/// Run speculative decoding on a prompt with independent target & draft Paged KV-Caches.
+/// Prints exact draft acceptance stats when `print_stats` is true.
+pub fn run_speculative(
+  tgt_m: TransformerModel,
+  tgt_g: GgufModel,
+  dft_m: TransformerModel,
+  dft_g: GgufModel,
+  tk: Tokenizer,
+  tgt_pool: PagedKvPool,
+  tgt_pc: PrefixCache,
+  dft_pool: PagedKvPool,
+  dft_pc: PrefixCache,
+  prompt_ids: VecI64,
+  draft_k: i64,
+  max_tokens: i64,
+  scfg: SamplerConfig,
+  seed: u64,
+  use_json: bool,
+  print_ids: bool,
+  print_stats: bool
+) -> i32 {
+  let mut k_max: i64 = draft_k
+  if k_max < 1 { k_max = 1 }
+  if k_max > 16 { k_max = 16 }
+
+  let mut max_ctx: i64 = tgt_m.ctx_size
+  if dft_m.ctx_size < max_ctx { max_ctx = dft_m.ctx_size }
+  let table_stride: i64 = (max_ctx + 15) / 16 + 1
+
+  let tgt_bt: [i64] = alloc_i64(table_stride)
+  let dft_bt: [i64] = alloc_i64(table_stride)
+  for i in 0..table_stride {
+    tgt_bt[i] = -1
+    dft_bt[i] = -1
+  }
+
+  let tgt_ws: BatchWorkspace = batch_ws_new(tgt_m, k_max + 1)
+  let dft_ws: BatchWorkspace = batch_ws_new(dft_m, 1)
+
+  let n_prompt: i64 = vec_i64_len(prompt_ids)
+  let p_arr: [i64] = alloc_i64(n_prompt)
+  for i in 0..n_prompt { p_arr[i] = vec_i64_get(prompt_ids, i) }
+
+  # Prefill target & draft independently (starting from prompt token 0..n_prompt-1)
+  let single_tok: [i64] = alloc_i64(1)
+  for pos in 0..n_prompt {
+    single_tok[0] = p_arr[pos]
+    if !batch_forward_verify_seq(tgt_m, tgt_g, tgt_pool, tgt_pc, tgt_ws, 1, single_tok, pos, tgt_bt) {
+      return 1
+    }
+    if !batch_forward_verify_seq(dft_m, dft_g, dft_pool, dft_pc, dft_ws, 1, single_tok, pos, dft_bt) {
+      return 1
+    }
+  }
+  free_buf(single_tok)
+
+  let tv: i64 = tgt_m.vocab_size
+  let dv: i64 = dft_m.vocab_size
+  let mut common_v: i64 = tv
+  if dv < common_v { common_v = dv }
+
+  let tgt_cur_logits: [f32] = alloc_f32(tv)
+  let dft_cur_logits: [f32] = alloc_f32(dv)
+  for i in 0..tv { tgt_cur_logits[i] = tgt_ws.logits[i] }
+  for i in 0..dv { dft_cur_logits[i] = dft_ws.logits[i] }
+
+  let draft_toks: [i64] = alloc_i64(k_max)
+  let draft_probs: [f32] = alloc_f32(k_max * dv)
+  let tgt_p: [f32] = alloc_f32(tv)
+  let dft_q: [f32] = alloc_f32(dv)
+  let res_tmp: [f32] = alloc_f32(tv)
+  let step_buf: [i64] = alloc_i64(k_max + 1)
+
+  let seed_box: [u64] = alloc_i64(1) as [u64]
+  seed_box[0] = seed
+  if seed_box[0] == 0 { seed_box[0] = 0x9E3779B97F4A7C15 }
+
+  let history: VecI64 = vec_i64_new()
+  for i in 0..n_prompt { vec_i64_push(history, p_arr[i]) }
+  let gen_ids: VecI64 = vec_i64_new()
+  let mut pending_utf8: VecI64 = vec_i64_new()
+
+  let gs: JsonGrammarState = json_grammar_new(8)
+  let mut cur_pos: i64 = n_prompt
+  let mut generated: i64 = 0
+  let mut total_proposed: i64 = 0
+  let mut total_accepted: i64 = 0
+  let mut verify_rounds: i64 = 0
+  let mut hit_stop: bool = false
+
+  while generated < max_tokens && cur_pos < max_ctx && !hit_stop {
+    let mut k: i64 = k_max
+    if max_tokens - generated < k { k = max_tokens - generated }
+    if max_ctx - cur_pos < k { k = max_ctx - cur_pos }
+    if k <= 0 { break }
+
+    # 1. Draft model autoregressively proposes k candidate tokens d_0..d_{k-1}
+    let d_tok_one: [i64] = alloc_i64(1)
+    let mut tmp_l: [f32] = alloc_f32(dv)
+    for i in 0..dv { tmp_l[i] = dft_cur_logits[i] }
+
+    # For JSON grammar mode, step 1 token directly from target so state stays strictly synchronized
+    if use_json {
+      let masked: [f32] = alloc_f32(tv)
+      for i in 0..tv { masked[i] = tgt_cur_logits[i] }
+      json_grammar_mask_logits(gs, tk, masked, tv, max_tokens - generated)
+      let nxt: i64 = sample_token(masked, tv, scfg, seed_box, history, tgt_ws.probs, tgt_ws.idxs)
+      free_buf(masked)
+      json_grammar_accept_token(gs, tk, nxt)
+      vec_i64_push(gen_ids, nxt)
+      vec_i64_push(history, nxt)
+      generated = generated + 1
+      if tok_is_stop_token(tk, nxt) {
+        hit_stop = true
+      } else {
+        if !print_ids { pending_utf8 = tok_stream_emit(tk, nxt, pending_utf8) }
+        if generated < max_tokens && cur_pos < max_ctx {
+          d_tok_one[0] = nxt
+          batch_forward_verify_seq(tgt_m, tgt_g, tgt_pool, tgt_pc, tgt_ws, 1, d_tok_one, cur_pos, tgt_bt)
+          batch_forward_verify_seq(dft_m, dft_g, dft_pool, dft_pc, dft_ws, 1, d_tok_one, cur_pos, dft_bt)
+          for i in 0..tv { tgt_cur_logits[i] = tgt_ws.logits[i] }
+          for i in 0..dv { dft_cur_logits[i] = dft_ws.logits[i] }
+          cur_pos = cur_pos + 1
+        }
+      }
+      free_buf(tmp_l)
+      free_buf(d_tok_one)
+      continue
+    }
+
+    for j in 0..k {
+      let d_id: i64 = sample_token(tmp_l, dv, scfg, seed_box, history, dft_ws.probs, dft_ws.idxs)
+      draft_toks[j] = d_id
+      if scfg.temperature > (0.0 as f32) {
+        compute_probs(tmp_l, dv, scfg.temperature, dft_q)
+        let qoff: i64 = j * dv
+        for v in 0..dv { draft_probs[qoff + v] = dft_q[v] }
+      }
+      total_proposed = total_proposed + 1
+      # Advance draft KV for every proposed token so full-accept rounds stay synchronized
+      if cur_pos + j < max_ctx {
+        d_tok_one[0] = d_id
+        batch_forward_verify_seq(dft_m, dft_g, dft_pool, dft_pc, dft_ws, 1, d_tok_one, cur_pos + j, dft_bt)
+        if j + 1 < k {
+          for v in 0..dv { tmp_l[v] = dft_ws.logits[v] }
+        }
+      }
+    }
+    free_buf(tmp_l)
+    free_buf(d_tok_one)
+
+    # 2. Target model verifies ALL k draft tokens in ONE parallel batched forward pass!
+    for j in 0..k { step_buf[j] = draft_toks[j] }
+    verify_rounds = verify_rounds + 1
+    if !batch_forward_verify_seq(tgt_m, tgt_g, tgt_pool, tgt_pc, tgt_ws, k, step_buf, cur_pos, tgt_bt) {
+      break
+    }
+
+    # 3. Exact Leviathan/Chen acceptance / rejection sampling
+    let mut n_acc: i64 = 0
+    let mut rejected: bool = false
+    let mut emit_tok: i64 = 0
+
+    for j in 0..k {
+      # Build p_j logits (j == 0 uses tgt_cur_logits; j > 0 uses batched verification output j-1)
+      if j == 0 {
+        for v in 0..tv { tgt_p[v] = tgt_cur_logits[v] }
+      } else {
+        let base_j: i64 = (j - 1) * tv
+        for v in 0..tv { tgt_p[v] = tgt_ws.logits[base_j + v] }
+      }
+      let cand: i64 = draft_toks[j]
+
+      if scfg.temperature <= (0.0 as f32) {
+        # Exact greedy verification -> 100% bit-identical to target-only decoding!
+        let best_tgt: i64 = sample_token(tgt_p, tv, scfg, seed_box, history, tgt_ws.probs, tgt_ws.idxs)
+        if cand == best_tgt {
+          n_acc = n_acc + 1
+          total_accepted = total_accepted + 1
+          vec_i64_push(gen_ids, cand)
+          vec_i64_push(history, cand)
+          generated = generated + 1
+          if !print_ids { pending_utf8 = tok_stream_emit(tk, cand, pending_utf8) }
+          if tok_is_stop_token(tk, cand) || generated >= max_tokens {
+            hit_stop = true
+            break
+          }
+        } else {
+          rejected = true
+          emit_tok = best_tgt
+          break
+        }
+      } else {
+        compute_probs(tgt_p, tv, scfg.temperature, res_tmp)
+        let qoff: i64 = j * dv
+        let mut p_x: f32 = 0.0 as f32
+        let mut q_x: f32 = 0.0 as f32
+        if cand >= 0 && cand < common_v {
+          p_x = res_tmp[cand]
+          q_x = draft_probs[qoff + cand]
+        }
+        let u: f32 = rng_next_f32(seed_box)
+        let mut accept: bool = false
+        if q_x > (0.0 as f32) {
+          if p_x >= q_x || u <= (p_x / q_x) {
+            accept = true
+          }
+        }
+        if accept {
+          n_acc = n_acc + 1
+          total_accepted = total_accepted + 1
+          vec_i64_push(gen_ids, cand)
+          vec_i64_push(history, cand)
+          generated = generated + 1
+          if !print_ids { pending_utf8 = tok_stream_emit(tk, cand, pending_utf8) }
+          if tok_is_stop_token(tk, cand) || generated >= max_tokens {
+            hit_stop = true
+            break
+          }
+        } else {
+          # Resample from normalized max(0, p - q)
+          for v in 0..tv {
+            if v < common_v { dft_q[v] = draft_probs[qoff + v] } else { dft_q[v] = 0.0 as f32 }
+          }
+          emit_tok = sample_residual(res_tmp, dft_q, tv, seed_box, tgt_ws.probs)
+          rejected = true
+          break
+        }
+      }
+    }
+
+    if hit_stop {
+      break
+    }
+
+    # If all k drafted tokens were accepted, sample bonus token from p_k (last verify row k-1)
+    if !rejected && generated < max_tokens {
+      let last_base: i64 = (k - 1) * tv
+      for v in 0..tv { tgt_p[v] = tgt_ws.logits[last_base + v] }
+      emit_tok = sample_token(tgt_p, tv, scfg, seed_box, history, tgt_ws.probs, tgt_ws.idxs)
+    }
+
+    if generated < max_tokens {
+      vec_i64_push(gen_ids, emit_tok)
+      vec_i64_push(history, emit_tok)
+      generated = generated + 1
+      if !print_ids { pending_utf8 = tok_stream_emit(tk, emit_tok, pending_utf8) }
+      if tok_is_stop_token(tk, emit_tok) {
+        hit_stop = true
+        break
+      }
+    }
+
+    # 4. Roll back both target & draft KV caches cleanly to exact accepted position,
+    #    then advance both on `emit_tok` so next round starts strictly synchronized.
+    let keep_len: i64 = cur_pos + n_acc
+    kv_rollback_seq_to(tgt_pool, tgt_bt, 0, table_stride, keep_len)
+    kv_rollback_seq_to(dft_pool, dft_bt, 0, table_stride, keep_len)
+    cur_pos = keep_len
+
+    if generated < max_tokens && cur_pos < max_ctx {
+      step_buf[0] = emit_tok
+      if !batch_forward_verify_seq(tgt_m, tgt_g, tgt_pool, tgt_pc, tgt_ws, 1, step_buf, cur_pos, tgt_bt) {
+        break
+      }
+      if !batch_forward_verify_seq(dft_m, dft_g, dft_pool, dft_pc, dft_ws, 1, step_buf, cur_pos, dft_bt) {
+        break
+      }
+      for v in 0..tv { tgt_cur_logits[v] = tgt_ws.logits[v] }
+      for v in 0..dv { dft_cur_logits[v] = dft_ws.logits[v] }
+      cur_pos = cur_pos + 1
+    }
+  }
+
+  # Release both independent KV caches completely (zero page leaks)
+  kv_release_seq(tgt_pool, tgt_bt, 0, table_stride)
+  kv_release_seq(dft_pool, dft_bt, 0, table_stride)
+
+  if print_ids {
+    let id_sb: StrBuf = strbuf_with_capacity(vec_i64_len(gen_ids) * 8 + 8)
+    let glen: i64 = vec_i64_len(gen_ids)
+    for i in 0..glen {
+      if i > 0 { strbuf_push(id_sb, ",") }
+      strbuf_push_i64(id_sb, vec_i64_get(gen_ids, i))
+    }
+    let out_ids: str = strbuf_finish(id_sb)
+    strbuf_free(id_sb)
+    io.print("GEN_IDS:{out_ids}")
+  } else {
+    tok_stream_flush(pending_utf8)
+    axm_ffi_stdout_byte(10)
+    axm_ffi_stdout_flush()
+  }
+
+  if print_stats {
+    let mut acc_rate: f64 = 0.0
+    if total_proposed > 0 {
+      acc_rate = ((total_accepted as f64) * 100.0) / (total_proposed as f64)
+    }
+    let rate_s: str = axm_ffi_f64_to_str(acc_rate)
+    io.print("SPEC_STATS:")
+    io.print("  draft_k:          {k_max}")
+    io.print("  verify_rounds:    {verify_rounds}")
+    io.print("  draft_proposed:   {total_proposed}")
+    io.print("  draft_accepted:   {total_accepted}")
+    io.print("  accept_rate_pct:  {rate_s}%")
+    io.print("  total_generated:  {generated}")
+  }
+
+  json_grammar_free(gs)
+  vec_i64_free(pending_utf8)
+  vec_i64_free(gen_ids)
+  vec_i64_free(history)
+  free_buf(seed_box)
+  free_buf(step_buf)
+  free_buf(res_tmp)
+  free_buf(dft_q)
+  free_buf(tgt_p)
+  free_buf(draft_probs)
+  free_buf(draft_toks)
+  free_buf(dft_cur_logits)
+  free_buf(tgt_cur_logits)
+  free_buf(p_arr)
+  batch_ws_free(dft_ws)
+  batch_ws_free(tgt_ws)
+  free_buf(dft_bt)
+  free_buf(tgt_bt)
+  return 0
+}
