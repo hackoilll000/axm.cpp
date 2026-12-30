@@ -1,0 +1,432 @@
+/// AXM.cpp — Standalone Local LLM Inference Engine CLI (Phase 1)
+/// Commands:
+///   axmcpp info -m <model.gguf>
+///   axmcpp run  -m <model.gguf> -p "<prompt>" [options]
+///   axmcpp chat -m <model.gguf> [options]
+///   axmcpp test-tok -m <model.gguf> -t "<text>"
+///   axmcpp dump-quant -m <model.gguf> --tensor <name> --out <path>
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/quant.axm"
+import "src/gguf.axm"
+import "src/tokenizer.axm"
+import "src/tensor.axm"
+import "src/model.axm"
+import "src/sampler.axm"
+
+fn print_usage() -> void {
+  io.print("AXM.cpp 0.1.0 — Standalone Local LLM Inference Engine (Apache-2.0)")
+  io.print("Usage:")
+  io.print("  axmcpp info -m <model.gguf>")
+  io.print("  axmcpp run  -m <model.gguf> -p \"<prompt>\" [--max-tokens N] [--temp F] [--top-k N]")
+  io.print("              [--top-p F] [--min-p F] [--repeat-penalty F] [--seed N]")
+  io.print("              [--ctx-size N] [--threads N] [--max-ram-mb N] [--kv-f16]")
+  io.print("              [--no-bos] [--dump-logits <path>] [--print-ids]")
+  io.print("  axmcpp chat -m <model.gguf> [--ctx-size N] [--max-tokens N] [--temp F] [--seed N]")
+  io.print("              [--threads N] [--max-ram-mb N] [--kv-f16]")
+  io.print("  axmcpp test-tok -m <model.gguf> -t \"<text>\" [--no-bos]")
+  io.print("  axmcpp test-dequant -m <model.gguf> --tensor <name> --out <path>")
+}
+
+fn format_chat_turn(arch_id: i64, user_msg: str) -> str {
+  let sb: StrBuf = strbuf_with_capacity(str_len(user_msg) + 64)
+  if arch_id == arch_qwen2() || arch_id == arch_qwen3() {
+    strbuf_push(sb, "<|im_start|>user\n")
+    strbuf_push(sb, user_msg)
+    strbuf_push(sb, "<|im_end|>\n<|im_start|>assistant\n")
+  } else if arch_id == arch_gemma() {
+    strbuf_push(sb, "<start_of_turn>user\n")
+    strbuf_push(sb, user_msg)
+    strbuf_push(sb, "<end_of_turn>\n<start_of_turn>model\n")
+  } else {
+    strbuf_push(sb, "<|start_header_id|>user<|end_header_id|>\n\n")
+    strbuf_push(sb, user_msg)
+    strbuf_push(sb, "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
+  }
+  let out: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  return out
+}
+
+pub fn main() -> i32 uses fs.read, fs.write {
+  let argc: i64 = sys_argc()
+  if argc < 2 {
+    print_usage()
+    return 1
+  }
+  let cmd: str = sys_argv(1)
+  if str_eq(cmd, "-h") || str_eq(cmd, "--help") || str_eq(cmd, "help") {
+    print_usage()
+    return 0
+  }
+
+  let mut model_path: str = ""
+  let mut prompt: str = ""
+  let mut test_text: str = ""
+  let mut tensor_name: str = ""
+  let mut out_path: str = ""
+  let mut dump_logits_path: str = ""
+  let mut max_tokens: i64 = 64
+  let mut temp: f32 = 0.0 as f32
+  let mut top_k: i64 = 40
+  let mut top_p: f32 = 0.95 as f32
+  let mut min_p: f32 = 0.05 as f32
+  let mut repeat_penalty: f32 = 1.0 as f32
+  let mut seed: u64 = 42
+  let mut ctx_size: i64 = 0
+  let mut threads: i64 = 0
+  let mut max_ram_mb: i64 = 0
+  let mut kv_f16: bool = false
+  let mut add_bos: bool = true
+  let mut print_ids: bool = false
+
+  let mut ai: i64 = 2
+  while ai < argc {
+    let a: str = sys_argv(ai)
+    if (str_eq(a, "-m") || str_eq(a, "--model")) && ai + 1 < argc {
+      model_path = sys_argv(ai + 1)
+      ai = ai + 2
+    } else if (str_eq(a, "-p") || str_eq(a, "--prompt")) && ai + 1 < argc {
+      prompt = sys_argv(ai + 1)
+      ai = ai + 2
+    } else if (str_eq(a, "-t") || str_eq(a, "--text")) && ai + 1 < argc {
+      test_text = sys_argv(ai + 1)
+      ai = ai + 2
+    } else if str_eq(a, "--tensor") && ai + 1 < argc {
+      tensor_name = sys_argv(ai + 1)
+      ai = ai + 2
+    } else if str_eq(a, "--out") && ai + 1 < argc {
+      out_path = sys_argv(ai + 1)
+      ai = ai + 2
+    } else if str_eq(a, "--dump-logits") && ai + 1 < argc {
+      dump_logits_path = sys_argv(ai + 1)
+      ai = ai + 2
+    } else if (str_eq(a, "-n") || str_eq(a, "--max-tokens")) && ai + 1 < argc {
+      max_tokens = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--temp") && ai + 1 < argc {
+      temp = axm_ffi_str_to_f64(sys_argv(ai + 1)) as f32
+      ai = ai + 2
+    } else if str_eq(a, "--top-k") && ai + 1 < argc {
+      top_k = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--top-p") && ai + 1 < argc {
+      top_p = axm_ffi_str_to_f64(sys_argv(ai + 1)) as f32
+      ai = ai + 2
+    } else if str_eq(a, "--min-p") && ai + 1 < argc {
+      min_p = axm_ffi_str_to_f64(sys_argv(ai + 1)) as f32
+      ai = ai + 2
+    } else if str_eq(a, "--repeat-penalty") && ai + 1 < argc {
+      repeat_penalty = axm_ffi_str_to_f64(sys_argv(ai + 1)) as f32
+      ai = ai + 2
+    } else if str_eq(a, "--seed") && ai + 1 < argc {
+      seed = str_to_i64(sys_argv(ai + 1)) as u64
+      ai = ai + 2
+    } else if str_eq(a, "--ctx-size") && ai + 1 < argc {
+      ctx_size = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--threads") && ai + 1 < argc {
+      threads = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--max-ram-mb") && ai + 1 < argc {
+      max_ram_mb = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--kv-f16") {
+      kv_f16 = true
+      ai = ai + 1
+    } else if str_eq(a, "--no-bos") {
+      add_bos = false
+      ai = ai + 1
+    } else if str_eq(a, "--print-ids") {
+      print_ids = true
+      ai = ai + 1
+    } else {
+      ai = ai + 1
+    }
+  }
+
+  if threads > 0 {
+    axm_ffi_set_threads(threads)
+  }
+
+  if str_eq(model_path, "") {
+    sys_eprintln("error: missing required -m <model.gguf>")
+    return 1
+  }
+
+  let g: GgufModel = gguf_load(model_path)
+  if !g.valid {
+    gguf_close(g)
+    return 1
+  }
+
+  if str_eq(cmd, "info") {
+    gguf_print_info(g)
+    gguf_close(g)
+    return 0
+  }
+
+  if str_eq(cmd, "test-dequant") {
+    let tidx: i64 = gguf_find_tensor(g, tensor_name)
+    if tidx < 0 {
+      sys_eprintln(str_concat("error: tensor not found: ", tensor_name))
+      gguf_close(g)
+      return 1
+    }
+    let tid: i64 = gguf_tensor_type(g, tidx)
+    let cols: i64 = gguf_tensor_ne0(g, tidx)
+    let rows: i64 = gguf_tensor_ne1(g, tidx)
+    let total: i64 = rows * cols
+    let off: i64 = gguf_tensor_abs_offset(g, tidx)
+    let rb: i64 = quant_row_bytes(tid, cols)
+    let out: [f32] = alloc_f32(total)
+    let row_tmp: [f32] = alloc_f32(cols)
+    for r in 0..rows {
+      dequant_row(g.data, off + r * rb, tid, row_tmp, cols)
+      for c in 0..cols {
+        out[r * cols + c] = row_tmp[c]
+      }
+    }
+    # Also verify vec_dot against exact dequantized dot with ramp vector x[i] = (i%17 - 8)*0.125
+    let x: [f32] = alloc_f32(cols)
+    for c in 0..cols {
+      x[c] = (((c % 17) - 8) as f32) * (0.125 as f32)
+    }
+    let mut max_err: f64 = 0.0
+    for r in 0..rows {
+      let fused: f64 = vec_dot_quant_f32(g.data, off + r * rb, tid, x, cols) as f64
+      let mut ref_dot: f64 = 0.0
+      for c in 0..cols {
+        ref_dot = ref_dot + (out[r * cols + c] as f64) * (x[c] as f64)
+      }
+      let mut err: f64 = fused - ref_dot
+      if err < 0.0 { err = 0.0 - err }
+      if err > max_err { max_err = err }
+    }
+    let tnm: str = quant_type_name(tid)
+    let err_s: str = axm_ffi_f64_to_sci(max_err)
+    io.print("dequant_test tensor={tensor_name} type={tnm} rows={rows} cols={cols} vec_dot_max_err={err_s}")
+    let mut rc: i32 = 0
+    if !str_eq(out_path, "") {
+      if axm_ffi_write_f32_file(out_path, out, total) != 0 {
+        sys_eprintln("error: failed to write dequant output")
+        rc = 1
+      }
+    }
+    free_buf(x)
+    free_buf(row_tmp)
+    free_buf(out)
+    gguf_close(g)
+    return rc
+  }
+
+  let tk: Tokenizer = tok_load_from_gguf(g)
+
+  if str_eq(cmd, "test-tok") {
+    let ids: VecI64 = vec_i64_new()
+    tok_encode(tk, test_text, add_bos, ids)
+    let n: i64 = vec_i64_len(ids)
+    let id_sb: StrBuf = strbuf_with_capacity(n * 8 + 8)
+    for i in 0..n {
+      if i > 0 { strbuf_push(id_sb, ",") }
+      strbuf_push_i64(id_sb, vec_i64_get(ids, i))
+    }
+    let id_line: str = strbuf_finish(id_sb)
+    strbuf_free(id_sb)
+    let decoded: str = tok_decode_all(tk, ids, add_bos)
+    io.print("IDS:{id_line}")
+    io.print("TEXT:{decoded}")
+    vec_i64_free(ids)
+    tok_free(tk)
+    gguf_close(g)
+    return 0
+  }
+
+  if str_eq(cmd, "run") {
+    let m: TransformerModel = model_init(g, ctx_size, max_ram_mb, kv_f16)
+    if !m.valid {
+      sys_eprintln("error: model initialization failed (missing core tensors)")
+      model_free(m)
+      tok_free(tk)
+      gguf_close(g)
+      return 1
+    }
+
+    let prompt_ids: VecI64 = vec_i64_new()
+    tok_encode(tk, prompt, add_bos, prompt_ids)
+    let plen: i64 = vec_i64_len(prompt_ids)
+    if plen == 0 {
+      if tk.bos_id >= 0 {
+        vec_i64_push(prompt_ids, tk.bos_id)
+      } else {
+        vec_i64_push(prompt_ids, 0)
+      }
+    }
+
+    let n_prompt: i64 = vec_i64_len(prompt_ids)
+    if n_prompt >= m.ctx_size {
+      sys_eprintln("error: prompt exceeds context size")
+      vec_i64_free(prompt_ids)
+      model_free(m)
+      tok_free(tk)
+      gguf_close(g)
+      return 1
+    }
+
+    let history: VecI64 = vec_i64_new()
+    let mut pending_utf8: VecI64 = vec_i64_new()
+    let gen_ids: VecI64 = vec_i64_new()
+    let seed_box: [u64] = alloc_i64(1) as [u64]
+    seed_box[0] = seed
+    if seed_box[0] == 0 { seed_box[0] = 0x9E3779B97F4A7C15 }
+
+    let scfg = SamplerConfig {
+      temperature: temp,
+      top_k: top_k,
+      top_p: top_p,
+      min_p: min_p,
+      repeat_penalty: repeat_penalty,
+      repeat_window: 64,
+    }
+
+    # Prefill prompt tokens sequentially
+    let mut pos: i64 = 0
+    let mut next_tok: i64 = 0
+    for i in 0..n_prompt {
+      let tid: i64 = vec_i64_get(prompt_ids, i)
+      model_forward(m, g, tid, pos)
+      vec_i64_push(history, tid)
+      pos = pos + 1
+    }
+
+    # Dump logits right after prompt prefill if requested (exact parity verification)
+    if !str_eq(dump_logits_path, "") {
+      axm_ffi_write_f32_file(dump_logits_path, m.buf_logits, m.vocab_size)
+    }
+
+    # Autoregressive decode loop (zero per-token malloc/free)
+    for step in 0..max_tokens {
+      next_tok = sample_token(m.buf_logits, m.vocab_size, scfg, seed_box, history, m.buf_probs, m.buf_idxs)
+      vec_i64_push(gen_ids, next_tok)
+      vec_i64_push(history, next_tok)
+      if tok_is_stop_token(tk, next_tok) {
+        break
+      }
+      if !print_ids {
+        pending_utf8 = tok_stream_emit(tk, next_tok, pending_utf8)
+      }
+      if pos >= m.ctx_size {
+        break
+      }
+      if step + 1 < max_tokens {
+        model_forward(m, g, next_tok, pos)
+        pos = pos + 1
+      }
+    }
+
+    if print_ids {
+      let id_sb: StrBuf = strbuf_with_capacity(vec_i64_len(gen_ids) * 8 + 8)
+      let glen: i64 = vec_i64_len(gen_ids)
+      for i in 0..glen {
+        if i > 0 { strbuf_push(id_sb, ",") }
+        strbuf_push_i64(id_sb, vec_i64_get(gen_ids, i))
+      }
+      let out_ids: str = strbuf_finish(id_sb)
+      strbuf_free(id_sb)
+      io.print("GEN_IDS:{out_ids}")
+    } else {
+      tok_stream_flush(pending_utf8)
+      axm_ffi_stdout_byte(10)
+      axm_ffi_stdout_flush()
+    }
+
+    free_buf(seed_box)
+    vec_i64_free(gen_ids)
+    vec_i64_free(pending_utf8)
+    vec_i64_free(history)
+    vec_i64_free(prompt_ids)
+    model_free(m)
+    tok_free(tk)
+    gguf_close(g)
+    return 0
+  }
+
+  if str_eq(cmd, "chat") {
+    let m: TransformerModel = model_init(g, ctx_size, max_ram_mb, kv_f16)
+    if !m.valid {
+      sys_eprintln("error: model initialization failed")
+      model_free(m)
+      tok_free(tk)
+      gguf_close(g)
+      return 1
+    }
+    let history: VecI64 = vec_i64_new()
+    let mut pending_utf8: VecI64 = vec_i64_new()
+    let seed_box: [u64] = alloc_i64(1) as [u64]
+    seed_box[0] = seed
+    if seed_box[0] == 0 { seed_box[0] = 0x9E3779B97F4A7C15 }
+    let scfg = SamplerConfig {
+      temperature: temp,
+      top_k: top_k,
+      top_p: top_p,
+      min_p: min_p,
+      repeat_penalty: repeat_penalty,
+      repeat_window: 64,
+    }
+    let mut pos: i64 = 0
+    let mut first_turn: bool = true
+    io.print("AXM.cpp interactive chat (type 'exit' or Ctrl-D to quit)")
+    while true {
+      sys_print_raw("> ")
+      axm_ffi_stdout_flush()
+      let line: str = axm_ffi_stdin_line()
+      if str_len(line) == 0 {
+        break
+      }
+      if str_eq(line, "exit") || str_eq(line, "quit") {
+        break
+      }
+      let turn: str = format_chat_turn(m.arch_id, line)
+      let turn_ids: VecI64 = vec_i64_new()
+      tok_encode(tk, turn, first_turn && add_bos, turn_ids)
+      first_turn = false
+      let tlen: i64 = vec_i64_len(turn_ids)
+      for i in 0..tlen {
+        if pos >= m.ctx_size { break }
+        let tid: i64 = vec_i64_get(turn_ids, i)
+        model_forward(m, g, tid, pos)
+        vec_i64_push(history, tid)
+        pos = pos + 1
+      }
+      vec_i64_free(turn_ids)
+      for step in 0..max_tokens {
+        if pos >= m.ctx_size { break }
+        let next_tok: i64 = sample_token(m.buf_logits, m.vocab_size, scfg, seed_box, history, m.buf_probs, m.buf_idxs)
+        vec_i64_push(history, next_tok)
+        if tok_is_stop_token(tk, next_tok) {
+          break
+        }
+        pending_utf8 = tok_stream_emit(tk, next_tok, pending_utf8)
+        model_forward(m, g, next_tok, pos)
+        pos = pos + 1
+      }
+      tok_stream_flush(pending_utf8)
+      axm_ffi_stdout_byte(10)
+      axm_ffi_stdout_flush()
+    }
+    free_buf(seed_box)
+    vec_i64_free(pending_utf8)
+    vec_i64_free(history)
+    model_free(m)
+    tok_free(tk)
+    gguf_close(g)
+    return 0
+  }
+
+  sys_eprintln(str_concat("error: unknown command: ", cmd))
+  print_usage()
+  tok_free(tk)
+  gguf_close(g)
+  return 1
+}

@@ -1,0 +1,138 @@
+/// AXM.cpp — Deterministic Sampler (Pure AXM-LANG)
+/// Supports: Greedy (temp<=0), Temperature, Top-K, Top-P, Min-P, Repetition Penalty, --seed.
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/tensor.axm"
+
+pub struct SamplerConfig {
+  temperature: f32,
+  top_k: i64,
+  top_p: f32,
+  min_p: f32,
+  repeat_penalty: f32,
+  repeat_window: i64,
+}
+
+/// Deterministic SplitMix64 -> uniform [0, 1), storing updated state in seed_box[0].
+pub fn rng_next_f32(seed_box: [u64]) -> f32 {
+  let mut z: u64 = seed_box[0] +% 0x9E3779B97F4A7C15
+  seed_box[0] = z
+  z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+  z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+  z = z ^ (z >> 31)
+  let u24: u64 = z >> 40
+  return (u24 as f32) / (16777216.0 as f32)
+}
+
+pub fn sampler_argmax(logits: [f32], n: i64) -> i64 {
+  let mut best_id: i64 = 0
+  let mut best_val: f32 = logits[0]
+  for i in 1..n {
+    if logits[i] > best_val {
+      best_val = logits[i]
+      best_id = i
+    }
+  }
+  return best_id
+}
+
+fn apply_repeat_penalty(logits: [f32], vocab_size: i64, history: VecI64, penalty: f32, window: i64) -> void {
+  if penalty == (1.0 as f32) || penalty <= 0.0 { return }
+  let hlen: i64 = vec_i64_len(history)
+  if hlen == 0 { return }
+  let mut start: i64 = hlen - window
+  if start < 0 { start = 0 }
+  for i in start..hlen {
+    let tid: i64 = vec_i64_get(history, i)
+    if tid >= 0 && tid < vocab_size {
+      if logits[tid] > 0.0 {
+        logits[tid] = logits[tid] / penalty
+      } else {
+        logits[tid] = logits[tid] * penalty
+      }
+    }
+  }
+}
+
+pub fn sample_token(
+  logits: [f32],
+  vocab_size: i64,
+  cfg: SamplerConfig,
+  seed_box: [u64],
+  history: VecI64,
+  probs: [f32],
+  idxs: [i64]
+) -> i64 {
+  for i in 0..vocab_size {
+    probs[i] = logits[i]
+  }
+  apply_repeat_penalty(probs, vocab_size, history, cfg.repeat_penalty, cfg.repeat_window)
+
+  if cfg.temperature <= (0.0 as f32) {
+    return sampler_argmax(probs, vocab_size)
+  }
+
+  let inv_t: f32 = (1.0 as f32) / cfg.temperature
+  for i in 0..vocab_size {
+    probs[i] = probs[i] * inv_t
+  }
+  softmax_inplace(probs, vocab_size)
+
+  for i in 0..vocab_size {
+    idxs[i] = i
+  }
+
+  let mut k: i64 = vocab_size
+  if cfg.top_k > 0 && cfg.top_k < k {
+    k = cfg.top_k
+  }
+
+  for i in 0..k {
+    let mut best_j: i64 = i
+    let mut best_p: f32 = probs[idxs[i]]
+    for j in (i + 1)..vocab_size {
+      let pj: f32 = probs[idxs[j]]
+      if pj > best_p {
+        best_p = pj
+        best_j = j
+      }
+    }
+    if best_j != i {
+      let tmp: i64 = idxs[i]
+      idxs[i] = idxs[best_j]
+      idxs[best_j] = tmp
+    }
+  }
+
+  let max_p: f32 = probs[idxs[0]]
+  let min_thresh: f32 = cfg.min_p * max_p
+  let mut keep: i64 = 0
+  let mut cum: f32 = 0.0
+  for i in 0..k {
+    let p: f32 = probs[idxs[i]]
+    if cfg.min_p > 0.0 && p < min_thresh && keep > 0 {
+      break
+    }
+    cum = cum + p
+    keep = keep + 1
+    if cfg.top_p > 0.0 && cfg.top_p < (1.0 as f32) && cum >= cfg.top_p {
+      break
+    }
+  }
+  if keep <= 0 { keep = 1 }
+
+  let mut total: f32 = 0.0
+  for i in 0..keep {
+    total = total + probs[idxs[i]]
+  }
+  let r: f32 = rng_next_f32(seed_box) * total
+  let mut acc: f32 = 0.0
+  for i in 0..keep {
+    acc = acc + probs[idxs[i]]
+    if acc >= r {
+      return idxs[i]
+    }
+  }
+  return idxs[keep - 1]
+}

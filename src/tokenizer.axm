@@ -1,0 +1,487 @@
+/// AXM.cpp — Embedded BPE & SentencePiece/Unigram Tokenizer (Pure AXM-LANG)
+/// Loads vocabulary directly from zero-copy GGUF metadata (zero external files).
+/// Supports special tokens, <0xNN> byte fallback, and split-safe streaming UTF-8 decode.
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/quant.axm"
+import "src/gguf.axm"
+
+pub fn tok_mode_bpe() -> i64 { return 1 }
+pub fn tok_mode_spm() -> i64 { return 2 }
+
+pub struct Tokenizer {
+  mode: i64,
+  vocab_size: i64,
+  bos_id: i64,
+  eos_id: i64,
+  eot_id: i64,
+  im_end_id: i64,
+  end_turn_id: i64,
+  tokens: VecStr,
+  token_lens: VecI64,
+  token_types: VecI64,
+  scores: [f64],
+  vocab_map: HashMapStrI64,
+  merge_ranks: HashMapStrI64,
+  max_token_len: i64,
+}
+
+fn tok_hex_digit(v: i64) -> i64 {
+  let d: i64 = v & 15
+  if d < 10 { return 48 + d }
+  return 65 + (d - 10)
+}
+
+fn tok_hex_val(ch: i64) -> i64 {
+  if ch >= 48 && ch <= 57 { return ch - 48 }
+  if ch >= 65 && ch <= 70 { return ch - 55 }
+  if ch >= 97 && ch <= 102 { return ch - 87 }
+  return -1
+}
+
+fn tok_byte_fallback_str(b: i64) -> str {
+  let v: i64 = b & 255
+  let sb: StrBuf = strbuf_with_capacity(8)
+  strbuf_push(sb, "<0x")
+  strbuf_push_char(sb, tok_hex_digit(v >> 4))
+  strbuf_push_char(sb, tok_hex_digit(v & 15))
+  strbuf_push(sb, ">")
+  let out: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  return out
+}
+
+fn tok_parse_byte_fallback(s: str) -> i64 {
+  if str_len(s) != 6 { return -1 }
+  if axm_ffi_str_byte_at(s, 0) != 60 { return -1 }  # '<'
+  if axm_ffi_str_byte_at(s, 1) != 48 { return -1 }  # '0'
+  if axm_ffi_str_byte_at(s, 2) != 120 { return -1 } # 'x'
+  if axm_ffi_str_byte_at(s, 5) != 62 { return -1 }  # '>'
+  let hi: i64 = tok_hex_val(axm_ffi_str_byte_at(s, 3))
+  let lo: i64 = tok_hex_val(axm_ffi_str_byte_at(s, 4))
+  if hi < 0 || lo < 0 { return -1 }
+  return (hi << 4) | lo
+}
+
+fn tok_pair_key(a: str, b: str) -> str {
+  let sb: StrBuf = strbuf_with_capacity(str_len(a) + str_len(b) + 2)
+  strbuf_push(sb, a)
+  strbuf_push_char(sb, 1)
+  strbuf_push(sb, b)
+  let out: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  return out
+}
+
+fn tok_is_special_type(tt: i64) -> bool {
+  return tt == 3 || tt == 4
+}
+
+pub fn tok_load_from_gguf(m: GgufModel) -> Tokenizer {
+  let mut mode: i64 = tok_mode_spm()
+  if str_eq(m.tok_model, "gpt2") || str_eq(m.tok_model, "bpe") || str_eq(m.arch, "qwen2") || str_eq(m.arch, "qwen3") {
+    mode = tok_mode_bpe()
+  } else if m.tok_merges_count > 0 && str_eq(m.tok_model, "") {
+    mode = tok_mode_bpe()
+  }
+
+  let mut score_cap: i64 = m.tok_tokens_count
+  if score_cap < 1 { score_cap = 1 }
+
+  let mut tk = Tokenizer {
+    mode: mode,
+    vocab_size: m.tok_tokens_count,
+    bos_id: m.tok_bos_id,
+    eos_id: m.tok_eos_id,
+    eot_id: -1,
+    im_end_id: -1,
+    end_turn_id: -1,
+    tokens: vec_str_new(),
+    token_lens: vec_i64_new(),
+    token_types: vec_i64_new(),
+    scores: alloc_f64(score_cap),
+    vocab_map: map_str_i64_new(),
+    merge_ranks: map_str_i64_new(),
+    max_token_len: 1,
+  }
+
+  let mut cur: i64 = m.tok_tokens_arr_off
+  if cur >= 0 {
+    for id in 0..m.tok_tokens_count {
+      let slen: i64 = read_le64(m.data, cur) as i64
+      cur = cur + 8
+      let ts: str = axm_ffi_bytes_to_str(m.data, cur, slen)
+      cur = cur + slen
+      vec_str_push(tk.tokens, ts)
+      vec_i64_push(tk.token_lens, slen)
+      if slen > tk.max_token_len && slen <= 128 {
+        tk.max_token_len = slen
+      }
+      if !map_str_i64_has(tk.vocab_map, ts) {
+        map_str_i64_set(tk.vocab_map, ts, id)
+      }
+      if str_eq(ts, "<|eot_id|>") { tk.eot_id = id }
+      else if str_eq(ts, "<|im_end|>") { tk.im_end_id = id }
+      else if str_eq(ts, "<end_of_turn>") { tk.end_turn_id = id }
+    }
+  }
+
+  if m.tok_scores_arr_off >= 0 && m.tok_scores_count == m.tok_tokens_count {
+    let sc_off: i64 = m.tok_scores_arr_off
+    for id in 0..m.tok_scores_count {
+      let mut sc: f64 = 0.0
+      if m.tok_scores_type == gguf_type_float32() {
+        sc = read_f32_le(m.data, sc_off + id * 4) as f64
+      } else if m.tok_scores_type == gguf_type_float64() {
+        sc = read_f64_le(m.data, sc_off + id * 8)
+      }
+      tk.scores[id] = sc
+    }
+  }
+
+  if m.tok_types_arr_off >= 0 && m.tok_types_count == m.tok_tokens_count {
+    let tt_off: i64 = m.tok_types_arr_off
+    for id in 0..m.tok_types_count {
+      let mut tt: i64 = 1
+      if m.tok_types_type == gguf_type_int32() || m.tok_types_type == gguf_type_uint32() {
+        tt = read_le32(m.data, tt_off + id * 4) as i64
+      }
+      vec_i64_push(tk.token_types, tt)
+    }
+  } else {
+    for id in 0..m.tok_tokens_count {
+      vec_i64_push(tk.token_types, 1)
+    }
+  }
+
+  let mut mcur: i64 = m.tok_merges_arr_off
+  if mcur >= 0 {
+    for rank in 0..m.tok_merges_count {
+      let mlen: i64 = read_le64(m.data, mcur) as i64
+      mcur = mcur + 8
+      let mut split_idx: i64 = -1
+      for j in 0..mlen {
+        if (m.data[mcur + j] as i64) == 32 {
+          split_idx = j
+          break
+        }
+      }
+      if split_idx > 0 && split_idx + 1 < mlen {
+        let left: str = axm_ffi_bytes_to_str(m.data, mcur, split_idx)
+        let right: str = axm_ffi_bytes_to_str(m.data, mcur + split_idx + 1, mlen - split_idx - 1)
+        let pkey: str = tok_pair_key(left, right)
+        if !map_str_i64_has(tk.merge_ranks, pkey) {
+          map_str_i64_set(tk.merge_ranks, pkey, rank)
+        }
+      }
+      mcur = mcur + mlen
+    }
+  }
+
+  return tk
+}
+
+pub fn tok_free(tk: Tokenizer) -> void {
+  vec_str_free(tk.tokens)
+  vec_i64_free(tk.token_lens)
+  vec_i64_free(tk.token_types)
+  free_buf(tk.scores)
+  map_str_i64_free(tk.vocab_map)
+  map_str_i64_free(tk.merge_ranks)
+}
+
+pub fn tok_is_stop_token(tk: Tokenizer, id: i64) -> bool {
+  if tk.eos_id >= 0 && id == tk.eos_id { return true }
+  if tk.eot_id >= 0 && id == tk.eot_id { return true }
+  if tk.im_end_id >= 0 && id == tk.im_end_id { return true }
+  if tk.end_turn_id >= 0 && id == tk.end_turn_id { return true }
+  return false
+}
+
+fn tok_lookup_byte(tk: Tokenizer, b: i64) -> i64 {
+  let bs: str = axm_ffi_byte_to_str(b)
+  if map_str_i64_has(tk.vocab_map, bs) {
+    return map_str_i64_get(tk.vocab_map, bs)
+  }
+  let fb: str = tok_byte_fallback_str(b)
+  if map_str_i64_has(tk.vocab_map, fb) {
+    return map_str_i64_get(tk.vocab_map, fb)
+  }
+  if tk.vocab_size > 0 { return 0 }
+  return -1
+}
+
+fn tok_encode_bpe(tk: Tokenizer, text: str, out_ids: VecI64) -> void {
+  let n: i64 = str_len(text)
+  if n == 0 { return }
+  let mut syms: VecStr = vec_str_new()
+  let mut i: i64 = 0
+  while i < n {
+    let mut matched_special: i64 = -1
+    if axm_ffi_str_byte_at(text, i) == 60 { # '<'
+      let max_s: i64 = n - i
+      let mut lim: i64 = tk.max_token_len
+      if lim > max_s { lim = max_s }
+      let mut l: i64 = lim
+      while l >= 3 {
+        let cand: str = str_substr(text, i, i + l)
+        if map_str_i64_has(tk.vocab_map, cand) {
+          let cid: i64 = map_str_i64_get(tk.vocab_map, cand)
+          let tt: i64 = vec_i64_get(tk.token_types, cid)
+          if tok_is_special_type(tt) || cid == tk.bos_id || cid == tk.eos_id || cid == tk.eot_id || cid == tk.im_end_id || cid == tk.end_turn_id {
+            matched_special = cid
+            vec_str_push(syms, cand)
+            i = i + l
+            break
+          }
+        }
+        l = l - 1
+      }
+    }
+    if matched_special >= 0 { continue }
+
+    let b: i64 = axm_ffi_str_byte_at(text, i)
+    let bs: str = axm_ffi_byte_to_str(b)
+    if map_str_i64_has(tk.vocab_map, bs) {
+      vec_str_push(syms, bs)
+    } else {
+      vec_str_push(syms, tok_byte_fallback_str(b))
+    }
+    i = i + 1
+  }
+
+  let mut keep_merging: bool = true
+  while keep_merging {
+    let scnt: i64 = vec_str_len(syms)
+    if scnt < 2 { break }
+    let mut best_rank: i64 = 1000000000000
+    let mut best_pos: i64 = -1
+    for p in 0..(scnt - 1) {
+      let left: str = vec_str_get(syms, p)
+      let right: str = vec_str_get(syms, p + 1)
+      let pkey: str = tok_pair_key(left, right)
+      if map_str_i64_has(tk.merge_ranks, pkey) {
+        let rk: i64 = map_str_i64_get(tk.merge_ranks, pkey)
+        if rk < best_rank {
+          best_rank = rk
+          best_pos = p
+        }
+      }
+    }
+    if best_pos < 0 {
+      keep_merging = false
+    } else {
+      let next_syms: VecStr = vec_str_new()
+      let mut p: i64 = 0
+      while p < scnt {
+        if p == best_pos {
+          let merged: str = str_concat(vec_str_get(syms, p), vec_str_get(syms, p + 1))
+          vec_str_push(next_syms, merged)
+          p = p + 2
+        } else {
+          vec_str_push(next_syms, vec_str_get(syms, p))
+          p = p + 1
+        }
+      }
+      vec_str_free(syms)
+      syms = next_syms
+    }
+  }
+
+  let final_len: i64 = vec_str_len(syms)
+  for k in 0..final_len {
+    let s: str = vec_str_get(syms, k)
+    if map_str_i64_has(tk.vocab_map, s) {
+      vec_i64_push(out_ids, map_str_i64_get(tk.vocab_map, s))
+    } else {
+      let slen: i64 = str_len(s)
+      for j in 0..slen {
+        let b: i64 = axm_ffi_str_byte_at(s, j)
+        vec_i64_push(out_ids, tok_lookup_byte(tk, b))
+      }
+    }
+  }
+  vec_str_free(syms)
+}
+
+fn tok_encode_spm(tk: Tokenizer, text: str, out_ids: VecI64) -> void {
+  let raw_len: i64 = str_len(text)
+  if raw_len == 0 { return }
+
+  let sb: StrBuf = strbuf_with_capacity(raw_len * 3 + 4)
+  for i in 0..raw_len {
+    let b: i64 = axm_ffi_str_byte_at(text, i)
+    if b == 32 {
+      strbuf_push_char(sb, 0xE2)
+      strbuf_push_char(sb, 0x96)
+      strbuf_push_char(sb, 0x81)
+    } else {
+      strbuf_push_char(sb, b)
+    }
+  }
+  let norm: str = strbuf_finish(sb)
+  strbuf_free(sb)
+
+  let n: i64 = str_len(norm)
+  let dp_score: [f64] = alloc_f64(n + 1)
+  let dp_prev: [i64] = alloc_i64(n + 1)
+  let dp_tok: [i64] = alloc_i64(n + 1)
+
+  dp_score[0] = 0.0
+  dp_prev[0] = -1
+  dp_tok[0] = -1
+  for i in 1..(n + 1) {
+    dp_score[i] = -1000000000000.0
+    dp_prev[i] = i - 1
+    dp_tok[i] = -1
+  }
+
+  for i in 0..n {
+    if dp_score[i] < -100000000000.0 { continue }
+    let mut lim: i64 = tk.max_token_len
+    if lim > n - i { lim = n - i }
+    for l in 1..(lim + 1) {
+      let piece: str = str_substr(norm, i, i + l)
+      if map_str_i64_has(tk.vocab_map, piece) {
+        let tid: i64 = map_str_i64_get(tk.vocab_map, piece)
+        let cand: f64 = dp_score[i] + tk.scores[tid]
+        if cand > dp_score[i + l] {
+          dp_score[i + l] = cand
+          dp_prev[i + l] = i
+          dp_tok[i + l] = tid
+        }
+      }
+    }
+    if dp_score[i + 1] < -100000000000.0 {
+      let b: i64 = axm_ffi_str_byte_at(norm, i)
+      dp_score[i + 1] = dp_score[i] - 1000.0
+      dp_prev[i + 1] = i
+      dp_tok[i + 1] = tok_lookup_byte(tk, b)
+    }
+  }
+
+  let rev: VecI64 = vec_i64_new()
+  let mut cur: i64 = n
+  while cur > 0 {
+    let tid: i64 = dp_tok[cur]
+    if tid >= 0 {
+      vec_i64_push(rev, tid)
+    }
+    cur = dp_prev[cur]
+  }
+  let rlen: i64 = vec_i64_len(rev)
+  let mut idx: i64 = rlen - 1
+  while idx >= 0 {
+    vec_i64_push(out_ids, vec_i64_get(rev, idx))
+    idx = idx - 1
+  }
+
+  vec_i64_free(rev)
+  free_buf(dp_score)
+  free_buf(dp_prev)
+  free_buf(dp_tok)
+}
+
+pub fn tok_encode(tk: Tokenizer, text: str, add_bos: bool, out_ids: VecI64) -> void {
+  if add_bos && tk.bos_id >= 0 {
+    vec_i64_push(out_ids, tk.bos_id)
+  }
+  if tk.mode == tok_mode_bpe() {
+    tok_encode_bpe(tk, text, out_ids)
+  } else {
+    tok_encode_spm(tk, text, out_ids)
+  }
+}
+
+pub fn tok_decode_token_bytes(tk: Tokenizer, id: i64, out_bytes: VecI64) -> void {
+  if id < 0 || id >= tk.vocab_size { return }
+  let tt: i64 = vec_i64_get(tk.token_types, id)
+  if tt == 3 { return }
+  let piece: str = vec_str_get(tk.tokens, id)
+  let fb_byte: i64 = tok_parse_byte_fallback(piece)
+  if fb_byte >= 0 {
+    vec_i64_push(out_bytes, fb_byte)
+    return
+  }
+  let plen: i64 = vec_i64_get(tk.token_lens, id)
+  let mut i: i64 = 0
+  while i < plen {
+    let b0: i64 = axm_ffi_str_byte_at(piece, i)
+    if tk.mode == tok_mode_spm() && i + 2 < plen && b0 == 0xE2 {
+      let b1: i64 = axm_ffi_str_byte_at(piece, i + 1)
+      let b2: i64 = axm_ffi_str_byte_at(piece, i + 2)
+      if b1 == 0x96 && b2 == 0x81 {
+        vec_i64_push(out_bytes, 32)
+        i = i + 3
+        continue
+      }
+    }
+    vec_i64_push(out_bytes, b0)
+    i = i + 1
+  }
+}
+
+pub fn tok_decode_all(tk: Tokenizer, ids: VecI64, skip_bos: bool) -> str {
+  let bytes: VecI64 = vec_i64_new()
+  let n: i64 = vec_i64_len(ids)
+  for i in 0..n {
+    let id: i64 = vec_i64_get(ids, i)
+    if skip_bos && i == 0 && tk.bos_id >= 0 && id == tk.bos_id {
+      continue
+    }
+    if tok_is_stop_token(tk, id) { continue }
+    tok_decode_token_bytes(tk, id, bytes)
+  }
+  let blen: i64 = vec_i64_len(bytes)
+  let sb: StrBuf = strbuf_with_capacity(blen + 1)
+  for j in 0..blen {
+    strbuf_push_char(sb, vec_i64_get(bytes, j))
+  }
+  let out: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  vec_i64_free(bytes)
+  return out
+}
+
+fn utf8_seq_len(lead: i64) -> i64 {
+  if (lead & 0x80) == 0 { return 1 }
+  if (lead & 0xE0) == 0xC0 { return 2 }
+  if (lead & 0xF0) == 0xE0 { return 3 }
+  if (lead & 0xF8) == 0xF0 { return 4 }
+  return 1
+}
+
+/// Stream a single token to stdout without splitting multi-byte UTF-8 sequences.
+/// Returns a new VecI64 containing only any incomplete trailing bytes.
+pub fn tok_stream_emit(tk: Tokenizer, id: i64, pending: VecI64) -> VecI64 {
+  tok_decode_token_bytes(tk, id, pending)
+  let total: i64 = vec_i64_len(pending)
+  let mut pos: i64 = 0
+  while pos < total {
+    let b: i64 = vec_i64_get(pending, pos)
+    let need: i64 = utf8_seq_len(b)
+    if pos + need > total {
+      break
+    }
+    for k in 0..need {
+      axm_ffi_stdout_byte(vec_i64_get(pending, pos + k))
+    }
+    pos = pos + need
+  }
+  axm_ffi_stdout_flush()
+  let rem: VecI64 = vec_i64_new()
+  for r in pos..total {
+    vec_i64_push(rem, vec_i64_get(pending, r))
+  }
+  vec_i64_free(pending)
+  return rem
+}
+
+pub fn tok_stream_flush(pending: VecI64) -> void {
+  let n: i64 = vec_i64_len(pending)
+  for i in 0..n {
+    axm_ffi_stdout_byte(vec_i64_get(pending, i))
+  }
+  axm_ffi_stdout_flush()
+}

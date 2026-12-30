@@ -1,0 +1,210 @@
+/// AXM.cpp — Pre-allocated Memory Arena & Core Transformer Math Ops (Pure AXM-LANG)
+/// Zero per-token malloc/free inside decode loop.
+/// Supports: RMSNorm (+optional offset), RoPE (Neox & interleaved), SwiGLU, GeGLU, Softmax.
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/quant.axm"
+
+pub struct TensorArena {
+  budget_bytes: i64,
+  used_bytes: i64,
+  oom: bool,
+  ptrs_f32: VecI64,
+  arena: Arena,
+}
+
+pub fn tarena_new(max_ram_mb: i64) -> TensorArena {
+  let mut cap: i64 = max_ram_mb * 1024 * 1024
+  if cap < 4 * 1024 * 1024 {
+    cap = 4 * 1024 * 1024
+  }
+  return TensorArena {
+    budget_bytes: cap,
+    used_bytes: 0,
+    oom: false,
+    ptrs_f32: vec_i64_new(),
+    arena: arena_new(cap),
+  }
+}
+
+pub fn tarena_alloc_f32(ta: TensorArena, n: i64) -> [f32] {
+  let aligned_n: i64 = ((n + 15) / 16) * 16
+  return arena_alloc_f32(ta.arena, aligned_n)
+}
+
+pub fn tarena_alloc_u8(ta: TensorArena, n: i64) -> [u8] {
+  let aligned_n: i64 = ((n + 63) / 64) * 64
+  return arena_alloc_u8(ta.arena, aligned_n)
+}
+
+pub fn tarena_used(ta: TensorArena) -> i64 {
+  return ta.used_bytes
+}
+
+pub fn tarena_free(ta: TensorArena) -> void {
+  vec_i64_free(ta.ptrs_f32)
+  arena_free(ta.arena)
+}
+
+/// Vector dot product using AXM-LANG f32x8 SIMD intrinsics (AVX2+FMA on x86-64).
+@fast
+pub fn vec_dot_f32_simd(a: [f32], b: [f32], n: i64) -> f32 {
+  let mut acc: f32x8 = f32x8_splat(0.0)
+  let mut i: i64 = 0
+  while i + 8 <= n {
+    let va: f32x8 = f32x8_load(a, i)
+    let vb: f32x8 = f32x8_load(b, i)
+    acc = f32x8_fma(va, vb, acc)
+    i = i + 8
+  }
+  let mut total: f32 = f32x8_hsum(acc)
+  while i < n {
+    total = total + a[i] * b[i]
+    i = i + 1
+  }
+  return total
+}
+
+pub fn vec_add_inplace(dst: [f32], src: [f32], n: i64) -> void {
+  for i in 0..n {
+    dst[i] = dst[i] + src[i]
+  }
+}
+
+pub fn vec_scale_inplace(dst: [f32], scale: f32, n: i64) -> void {
+  for i in 0..n {
+    dst[i] = dst[i] * scale
+  }
+}
+
+pub fn vec_copy_f32(dst: [f32], src: [f32], n: i64) -> void {
+  for i in 0..n {
+    dst[i] = src[i]
+  }
+}
+
+/// RMSNorm reading weights zero-copy from mmapped GGUF buffer.
+/// weight_offset = 0.0 for Llama/Qwen, 1.0 for Gemma/Gemma2/Gemma3.
+pub fn rmsnorm_quant(out: [f32], x: [f32], w_buf: [u8], w_off: i64, w_tid: i64, n: i64, eps: f32, weight_offset: f32) -> void {
+  let mut ss: f64 = 0.0
+  for i in 0..n {
+    let v: f64 = x[i] as f64
+    ss = ss + v * v
+  }
+  let mean_sq: f64 = ss / (n as f64)
+  let inv_rms: f64 = 1.0 / sqrt(mean_sq + (eps as f64))
+  if w_tid == 0 {
+    for i in 0..n {
+      let w: f64 = (read_f32_le(w_buf, w_off + i * 4) + weight_offset) as f64
+      out[i] = ((x[i] as f64) * inv_rms * w) as f32
+    }
+    return
+  }
+  if w_tid == 1 {
+    for i in 0..n {
+      let w: f64 = (read_f16_le(w_buf, w_off + i * 2) + weight_offset) as f64
+      out[i] = ((x[i] as f64) * inv_rms * w) as f32
+    }
+    return
+  }
+  for i in 0..n {
+    out[i] = ((x[i] as f64) * inv_rms) as f32
+  }
+  let tmp: [f32] = alloc_f32(n)
+  dequant_row(w_buf, w_off, w_tid, tmp, n)
+  for i in 0..n {
+    out[i] = out[i] * (tmp[i] + weight_offset)
+  }
+  free_buf(tmp)
+}
+
+/// RMSNorm in-place for a single head vector (e.g., Qwen3 QK-Norm).
+pub fn rmsnorm_head_inplace(x: [f32], head_off: i64, w_buf: [u8], w_off: i64, w_tid: i64, head_dim: i64, eps: f32, weight_offset: f32) -> void {
+  let mut ss: f64 = 0.0
+  for i in 0..head_dim {
+    let v: f64 = x[head_off + i] as f64
+    ss = ss + v * v
+  }
+  let inv_rms: f64 = 1.0 / sqrt(ss / (head_dim as f64) + (eps as f64))
+  for i in 0..head_dim {
+    let mut w: f32 = 1.0
+    if w_tid == 0 {
+      w = read_f32_le(w_buf, w_off + i * 4)
+    } else if w_tid == 1 {
+      w = read_f16_le(w_buf, w_off + i * 2)
+    }
+    x[head_off + i] = ((x[head_off + i] as f64) * inv_rms * ((w + weight_offset) as f64)) as f32
+  }
+}
+
+/// Rotary Position Embedding (RoPE).
+/// neox_mode == false: interleaved pairs (2i, 2i+1) — Llama 2/3, Mistral.
+/// neox_mode == true:  half-split pairs (i, i + rope_dim/2) — Qwen 2/3, Gemma 1/2/3.
+pub fn rope_apply(x: [f32], n_heads: i64, head_dim: i64, rope_dim: i64, pos: i64, freq_base: f32, neox_mode: bool) -> void {
+  let half: i64 = rope_dim / 2
+  let fpos: f32 = pos as f32
+  for h in 0..n_heads {
+    let base: i64 = h * head_dim
+    for i in 0..half {
+      let exp_val: f32 = ((2 * i) as f32) / (rope_dim as f32)
+      let freq: f32 = 1.0 / axm_ffi_powf(freq_base, exp_val)
+      let angle: f32 = fpos * freq
+      let c: f32 = axm_ffi_cosf(angle)
+      let s: f32 = axm_ffi_sinf(angle)
+      if neox_mode {
+        let x0: f32 = x[base + i]
+        let x1: f32 = x[base + i + half]
+        x[base + i] = x0 * c - x1 * s
+        x[base + i + half] = x0 * s + x1 * c
+      } else {
+        let x0: f32 = x[base + 2 * i]
+        let x1: f32 = x[base + 2 * i + 1]
+        x[base + 2 * i] = x0 * c - x1 * s
+        x[base + 2 * i + 1] = x0 * s + x1 * c
+      }
+    }
+  }
+}
+
+/// SwiGLU activation: out[i] = silu(gate[i]) * up[i]
+pub fn swiglu(out: [f32], gate: [f32], up: [f32], n: i64) -> void {
+  for i in 0..n {
+    let g: f32 = gate[i]
+    let silu: f32 = g / (1.0 + axm_ffi_expf(0.0 - g))
+    out[i] = silu * up[i]
+  }
+}
+
+/// GeGLU activation (tanh approximation): out[i] = gelu_tanh(gate[i]) * up[i]
+pub fn geglu(out: [f32], gate: [f32], up: [f32], n: i64) -> void {
+  let c0: f32 = 0.7978845608 as f32 # sqrt(2/pi)
+  let c1: f32 = 0.044715 as f32
+  for i in 0..n {
+    let g: f32 = gate[i]
+    let inner: f32 = c0 * (g + c1 * g * g * g)
+    let gelu: f32 = (0.5 as f32) * g * ((1.0 as f32) + axm_ffi_tanhf(inner))
+    out[i] = gelu * up[i]
+  }
+}
+
+/// Numerically stable in-place Softmax over x[0..n].
+pub fn softmax_inplace(x: [f32], n: i64) -> void {
+  if n <= 0 { return }
+  let mut max_v: f32 = x[0]
+  for i in 1..n {
+    if x[i] > max_v {
+      max_v = x[i]
+    }
+  }
+  let mut sum: f64 = 0.0
+  for i in 0..n {
+    let e: f32 = axm_ffi_expf(x[i] - max_v)
+    x[i] = e
+    sum = sum + (e as f64)
+  }
+  let inv: f32 = (1.0 / sum) as f32
+  for i in 0..n {
+    x[i] = x[i] * inv
+  }
+}

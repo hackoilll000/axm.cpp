@@ -1,0 +1,29 @@
+[package]
+name = "axmcpp"
+version = "0.1.0"
+edition = "2026"
+authors = ["AXM.cpp Contributors"]
+entry = "src/main.axm"
+license = "Apache-2.0"
+
+[build]
+target = "c11"
+mode = "release"
+superopt = true
+deterministic = true
+
+[capabilities]
+crypto = false
+fs.read = ["*"]
+fs.write = ["*"]
+net = false
+sys.proc = false
+gpu = false
+hw.mmio = false
+ffi = true
+
+[security]
+taint_tracking = false
+lock_ram = false
+allow_unsafe = false
+forbid_telemetry = true

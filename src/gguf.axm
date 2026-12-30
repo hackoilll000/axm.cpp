@@ -1,0 +1,541 @@
+/// AXM.cpp — Zero-copy GGUF v2/v3 mmap loader & tensor index (Pure AXM-LANG)
+/// Parses 24-byte header, all 13 metadata KV types, tensor table, and alignment.
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/quant.axm"
+
+pub fn gguf_magic() -> u64 { return 0x46554747 }
+
+pub fn gguf_type_uint8() -> i64 { return 0 }
+pub fn gguf_type_int8() -> i64 { return 1 }
+pub fn gguf_type_uint16() -> i64 { return 2 }
+pub fn gguf_type_int16() -> i64 { return 3 }
+pub fn gguf_type_uint32() -> i64 { return 4 }
+pub fn gguf_type_int32() -> i64 { return 5 }
+pub fn gguf_type_float32() -> i64 { return 6 }
+pub fn gguf_type_bool() -> i64 { return 7 }
+pub fn gguf_type_string() -> i64 { return 8 }
+pub fn gguf_type_array() -> i64 { return 9 }
+pub fn gguf_type_uint64() -> i64 { return 10 }
+pub fn gguf_type_int64() -> i64 { return 11 }
+pub fn gguf_type_float64() -> i64 { return 12 }
+
+pub struct GgufModel {
+  valid: bool,
+  path: str,
+  data: [u8],
+  file_size: i64,
+  version: i64,
+  tensor_count: i64,
+  kv_count: i64,
+  alignment: i64,
+  data_offset: i64,
+
+  # Architecture & hyperparameters
+  arch: str,
+  model_name: str,
+  context_length: i64,
+  embedding_length: i64,
+  block_count: i64,
+  feed_forward_length: i64,
+  head_count: i64,
+  head_count_kv: i64,
+  key_length: i64,
+  value_length: i64,
+  rms_norm_eps: f32,
+  rope_freq_base: f32,
+  rope_dim_count: i64,
+  attn_softcap: f32,
+  final_softcap: f32,
+
+  # Tokenizer metadata byte ranges (zero-copy into mmapped data)
+  tok_model: str,
+  tok_bos_id: i64,
+  tok_eos_id: i64,
+  tok_has_bos: bool,
+  tok_has_eos: bool,
+  tok_chat_template: str,
+  tok_tokens_arr_off: i64,
+  tok_tokens_count: i64,
+  tok_scores_arr_off: i64,
+  tok_scores_count: i64,
+  tok_scores_type: i64,
+  tok_types_arr_off: i64,
+  tok_types_count: i64,
+  tok_types_type: i64,
+  tok_merges_arr_off: i64,
+  tok_merges_count: i64,
+
+  # Tensor table
+  t_names: VecStr,
+  t_ndims: VecI64,
+  t_ne0: VecI64,
+  t_ne1: VecI64,
+  t_ne2: VecI64,
+  t_ne3: VecI64,
+  t_type: VecI64,
+  t_offset: VecI64,
+  t_index: HashMapStrI64,
+}
+
+fn gguf_scalar_size(vtype: i64) -> i64 {
+  if vtype == 0 || vtype == 1 || vtype == 7 { return 1 }
+  if vtype == 2 || vtype == 3 { return 2 }
+  if vtype == 4 || vtype == 5 || vtype == 6 { return 4 }
+  if vtype == 10 || vtype == 11 || vtype == 12 { return 8 }
+  return 0
+}
+
+fn gguf_read_u64_as_i64(buf: [u8], off: i64, vtype: i64) -> i64 {
+  if vtype == 0 { return (buf[off] as i64) & 255 }
+  if vtype == 1 { return u8_to_i8_val(buf[off] as i64) }
+  if vtype == 2 { return read_le16(buf, off) as i64 }
+  if vtype == 3 {
+    let v: i64 = read_le16(buf, off) as i64
+    if v >= 32768 { return v - 65536 }
+    return v
+  }
+  if vtype == 4 { return read_le32(buf, off) as i64 }
+  if vtype == 5 {
+    let v: i64 = read_le32(buf, off) as i64
+    if v >= 2147483648 { return v - 4294967296 }
+    return v
+  }
+  if vtype == 7 {
+    if (buf[off] as i64) != 0 { return 1 }
+    return 0
+  }
+  if vtype == 10 || vtype == 11 {
+    return read_le64(buf, off) as i64
+  }
+  return 0
+}
+
+fn gguf_read_f32_any(buf: [u8], off: i64, vtype: i64) -> f32 {
+  if vtype == 6 { return read_f32_le(buf, off) }
+  if vtype == 12 { return read_f64_le(buf, off) as f32 }
+  return gguf_read_u64_as_i64(buf, off, vtype) as f32
+}
+
+/// Skip any GGUF metadata value starting at `off`, returning the byte offset right after it.
+fn gguf_skip_value(buf: [u8], file_size: i64, off: i64, vtype: i64) -> i64 {
+  let ssz: i64 = gguf_scalar_size(vtype)
+  if ssz > 0 {
+    return off + ssz
+  }
+  if vtype == gguf_type_string() {
+    if off + 8 > file_size { return -1 }
+    let slen: i64 = read_le64(buf, off) as i64
+    if slen < 0 || off + 8 + slen > file_size { return -1 }
+    return off + 8 + slen
+  }
+  if vtype == gguf_type_array() {
+    if off + 12 > file_size { return -1 }
+    let elem_type: i64 = read_le32(buf, off) as i64
+    let count: i64 = read_le64(buf, off + 4) as i64
+    let mut cur: i64 = off + 12
+    let esz: i64 = gguf_scalar_size(elem_type)
+    if esz > 0 {
+      if cur + count * esz > file_size { return -1 }
+      return cur + count * esz
+    }
+    for i in 0..count {
+      cur = gguf_skip_value(buf, file_size, cur, elem_type)
+      if cur < 0 { return -1 }
+    }
+    return cur
+  }
+  return -1
+}
+
+fn gguf_align_up(val: i64, align: i64) -> i64 {
+  if align <= 1 { return val }
+  let rem: i64 = val % align
+  if rem == 0 { return val }
+  return val + (align - rem)
+}
+
+fn gguf_empty(path: str) -> GgufModel {
+  let mut m = GgufModel {
+    valid: false,
+    path: path,
+    data: alloc_u8(1),
+    file_size: 0,
+    version: 0,
+    tensor_count: 0,
+    kv_count: 0,
+    alignment: 32,
+    data_offset: 0,
+    arch: "",
+    model_name: "",
+    context_length: 0,
+    embedding_length: 0,
+    block_count: 0,
+    feed_forward_length: 0,
+    head_count: 0,
+    head_count_kv: 0,
+    key_length: 0,
+    value_length: 0,
+    rms_norm_eps: 0.00001 as f32,
+    rope_freq_base: 10000.0 as f32,
+    rope_dim_count: 0,
+    attn_softcap: 0.0 as f32,
+    final_softcap: 0.0 as f32,
+    tok_model: "",
+    tok_bos_id: -1,
+    tok_eos_id: -1,
+    tok_has_bos: false,
+    tok_has_eos: false,
+    tok_chat_template: "",
+    tok_tokens_arr_off: -1,
+    tok_tokens_count: 0,
+    tok_scores_arr_off: -1,
+    tok_scores_count: 0,
+    tok_scores_type: -1,
+    tok_types_arr_off: -1,
+    tok_types_count: 0,
+    tok_types_type: -1,
+    tok_merges_arr_off: -1,
+    tok_merges_count: 0,
+    t_names: vec_str_new(),
+    t_ndims: vec_i64_new(),
+    t_ne0: vec_i64_new(),
+    t_ne1: vec_i64_new(),
+    t_ne2: vec_i64_new(),
+    t_ne3: vec_i64_new(),
+    t_type: vec_i64_new(),
+    t_offset: vec_i64_new(),
+    t_index: map_str_i64_new(),
+  }
+  return m
+}
+
+fn gguf_apply_arch_kv(m: GgufModel, buf: [u8], key: str, vtype: i64, voff: i64) -> GgufModel {
+  let mut r = m
+  let arch: str = r.arch
+  if str_eq(arch, "") { return r }
+  let prefix: str = str_concat(arch, ".")
+  if !str_starts_with(key, prefix) { return r }
+  let sub: str = str_substr(key, str_len(prefix), str_len(key))
+  if str_eq(sub, "context_length") {
+    r.context_length = gguf_read_u64_as_i64(buf, voff, vtype)
+  } else if str_eq(sub, "embedding_length") {
+    r.embedding_length = gguf_read_u64_as_i64(buf, voff, vtype)
+  } else if str_eq(sub, "block_count") {
+    r.block_count = gguf_read_u64_as_i64(buf, voff, vtype)
+  } else if str_eq(sub, "feed_forward_length") {
+    r.feed_forward_length = gguf_read_u64_as_i64(buf, voff, vtype)
+  } else if str_eq(sub, "attention.head_count") {
+    r.head_count = gguf_read_u64_as_i64(buf, voff, vtype)
+  } else if str_eq(sub, "attention.head_count_kv") {
+    r.head_count_kv = gguf_read_u64_as_i64(buf, voff, vtype)
+  } else if str_eq(sub, "attention.key_length") {
+    r.key_length = gguf_read_u64_as_i64(buf, voff, vtype)
+  } else if str_eq(sub, "attention.value_length") {
+    r.value_length = gguf_read_u64_as_i64(buf, voff, vtype)
+  } else if str_eq(sub, "attention.layer_norm_rms_epsilon") {
+    r.rms_norm_eps = gguf_read_f32_any(buf, voff, vtype)
+  } else if str_eq(sub, "attention.layer_norm_epsilon") {
+    if r.rms_norm_eps == (0.00001 as f32) {
+      r.rms_norm_eps = gguf_read_f32_any(buf, voff, vtype)
+    }
+  } else if str_eq(sub, "rope.freq_base") {
+    r.rope_freq_base = gguf_read_f32_any(buf, voff, vtype)
+  } else if str_eq(sub, "rope.dimension_count") {
+    r.rope_dim_count = gguf_read_u64_as_i64(buf, voff, vtype)
+  } else if str_eq(sub, "attn_logit_softcapping") {
+    r.attn_softcap = gguf_read_f32_any(buf, voff, vtype)
+  } else if str_eq(sub, "final_logit_softcapping") {
+    r.final_softcap = gguf_read_f32_any(buf, voff, vtype)
+  }
+  return r
+}
+
+pub fn gguf_load(path: str) -> GgufModel uses fs.read {
+  let mut m: GgufModel = gguf_empty(path)
+  let fsz: i64 = axm_ffi_file_size(path)
+  if fsz < 24 {
+    sys_eprintln(str_concat("error: GGUF file missing or smaller than 24 bytes: ", path))
+    return m
+  }
+  let data: [u8] = axm_ffi_mmap_ro(path)
+  let magic: u64 = read_le32(data, 0)
+  if magic != gguf_magic() {
+    sys_eprintln("error: invalid GGUF magic (expected 0x46554747 'GGUF')")
+    axm_ffi_munmap(data, fsz)
+    return m
+  }
+  let ver: i64 = read_le32(data, 4) as i64
+  if ver != 2 && ver != 3 {
+    sys_eprintln("error: unsupported GGUF version (expected 2 or 3)")
+    axm_ffi_munmap(data, fsz)
+    return m
+  }
+  free_buf(m.data)
+  m.data = data
+  m.file_size = fsz
+  m.version = ver
+  m.tensor_count = read_le64(data, 8) as i64
+  m.kv_count = read_le64(data, 16) as i64
+
+  # Pass 1: parse metadata KVs (defer arch-prefixed keys if general.architecture appears later)
+  let deferred_keys: VecStr = vec_str_new()
+  let deferred_types: VecI64 = vec_i64_new()
+  let deferred_offs: VecI64 = vec_i64_new()
+
+  let mut cur: i64 = 24
+  for ki in 0..m.kv_count {
+    if cur + 8 > fsz {
+      sys_eprintln("error: truncated GGUF metadata key length")
+      return m
+    }
+    let klen: i64 = read_le64(data, cur) as i64
+    cur = cur + 8
+    if klen < 0 || cur + klen + 4 > fsz {
+      sys_eprintln("error: truncated GGUF metadata key")
+      return m
+    }
+    let key: str = axm_ffi_bytes_to_str(data, cur, klen)
+    cur = cur + klen
+    let vtype: i64 = read_le32(data, cur) as i64
+    cur = cur + 4
+    let voff: i64 = cur
+    let next_cur: i64 = gguf_skip_value(data, fsz, voff, vtype)
+    if next_cur < 0 {
+      sys_eprintln(str_concat("error: invalid GGUF metadata value for key: ", key))
+      return m
+    }
+
+    if str_eq(key, "general.architecture") && vtype == gguf_type_string() {
+      let slen: i64 = read_le64(data, voff) as i64
+      m.arch = axm_ffi_bytes_to_str(data, voff + 8, slen)
+    } else if str_eq(key, "general.name") && vtype == gguf_type_string() {
+      let slen: i64 = read_le64(data, voff) as i64
+      m.model_name = axm_ffi_bytes_to_str(data, voff + 8, slen)
+    } else if str_eq(key, "general.alignment") {
+      let al: i64 = gguf_read_u64_as_i64(data, voff, vtype)
+      if al > 0 { m.alignment = al }
+    } else if str_eq(key, "tokenizer.ggml.model") && vtype == gguf_type_string() {
+      let slen: i64 = read_le64(data, voff) as i64
+      m.tok_model = axm_ffi_bytes_to_str(data, voff + 8, slen)
+    } else if str_eq(key, "tokenizer.ggml.bos_token_id") {
+      m.tok_bos_id = gguf_read_u64_as_i64(data, voff, vtype)
+      m.tok_has_bos = true
+    } else if str_eq(key, "tokenizer.ggml.eos_token_id") {
+      m.tok_eos_id = gguf_read_u64_as_i64(data, voff, vtype)
+      m.tok_has_eos = true
+    } else if str_eq(key, "tokenizer.chat_template") && vtype == gguf_type_string() {
+      let slen: i64 = read_le64(data, voff) as i64
+      m.tok_chat_template = axm_ffi_bytes_to_str(data, voff + 8, slen)
+    } else if str_eq(key, "tokenizer.ggml.tokens") && vtype == gguf_type_array() {
+      let count: i64 = read_le64(data, voff + 4) as i64
+      m.tok_tokens_arr_off = voff + 12
+      m.tok_tokens_count = count
+    } else if str_eq(key, "tokenizer.ggml.scores") && vtype == gguf_type_array() {
+      m.tok_scores_type = read_le32(data, voff) as i64
+      m.tok_scores_count = read_le64(data, voff + 4) as i64
+      m.tok_scores_arr_off = voff + 12
+    } else if str_eq(key, "tokenizer.ggml.token_type") && vtype == gguf_type_array() {
+      m.tok_types_type = read_le32(data, voff) as i64
+      m.tok_types_count = read_le64(data, voff + 4) as i64
+      m.tok_types_arr_off = voff + 12
+    } else if str_eq(key, "tokenizer.ggml.merges") && vtype == gguf_type_array() {
+      m.tok_merges_count = read_le64(data, voff + 4) as i64
+      m.tok_merges_arr_off = voff + 12
+    } else {
+      vec_str_push(deferred_keys, key)
+      vec_i64_push(deferred_types, vtype)
+      vec_i64_push(deferred_offs, voff)
+    }
+    cur = next_cur
+  }
+
+  # Apply architecture-prefixed hyperparameters now that m.arch is known
+  let dcnt: i64 = vec_str_len(deferred_keys)
+  for di in 0..dcnt {
+    m = gguf_apply_arch_kv(m, data, vec_str_get(deferred_keys, di), vec_i64_get(deferred_types, di), vec_i64_get(deferred_offs, di))
+  }
+  vec_str_free(deferred_keys)
+  vec_i64_free(deferred_types)
+  vec_i64_free(deferred_offs)
+
+  # Fill sensible defaults for derived attention dims
+  if m.head_count_kv <= 0 { m.head_count_kv = m.head_count }
+  if m.head_count > 0 && m.key_length <= 0 {
+    m.key_length = m.embedding_length / m.head_count
+  }
+  if m.value_length <= 0 { m.value_length = m.key_length }
+  if m.rope_dim_count <= 0 { m.rope_dim_count = m.key_length }
+
+  # Parse tensor info entries
+  for ti in 0..m.tensor_count {
+    if cur + 8 > fsz {
+      sys_eprintln("error: truncated GGUF tensor name length")
+      return m
+    }
+    let tlen: i64 = read_le64(data, cur) as i64
+    cur = cur + 8
+    if tlen < 0 || cur + tlen + 4 > fsz {
+      sys_eprintln("error: truncated GGUF tensor name")
+      return m
+    }
+    let tname: str = axm_ffi_bytes_to_str(data, cur, tlen)
+    cur = cur + tlen
+    let ndims: i64 = read_le32(data, cur) as i64
+    cur = cur + 4
+    let mut ne0: i64 = 1
+    let mut ne1: i64 = 1
+    let mut ne2: i64 = 1
+    let mut ne3: i64 = 1
+    for di in 0..ndims {
+      if cur + 8 > fsz {
+        sys_eprintln("error: truncated GGUF tensor dims")
+        return m
+      }
+      let dv: i64 = read_le64(data, cur) as i64
+      cur = cur + 8
+      if di == 0 { ne0 = dv }
+      else if di == 1 { ne1 = dv }
+      else if di == 2 { ne2 = dv }
+      else if di == 3 { ne3 = dv }
+    }
+    if cur + 12 > fsz {
+      sys_eprintln("error: truncated GGUF tensor type/offset")
+      return m
+    }
+    let gtype: i64 = read_le32(data, cur) as i64
+    let toff: i64 = read_le64(data, cur + 4) as i64
+    cur = cur + 12
+
+    vec_str_push(m.t_names, tname)
+    vec_i64_push(m.t_ndims, ndims)
+    vec_i64_push(m.t_ne0, ne0)
+    vec_i64_push(m.t_ne1, ne1)
+    vec_i64_push(m.t_ne2, ne2)
+    vec_i64_push(m.t_ne3, ne3)
+    vec_i64_push(m.t_type, gtype)
+    vec_i64_push(m.t_offset, toff)
+    map_str_i64_set(m.t_index, tname, ti)
+  }
+
+  m.data_offset = gguf_align_up(cur, m.alignment)
+  m.valid = true
+  return m
+}
+
+pub fn gguf_close(m: GgufModel) -> void {
+  if m.valid && m.file_size > 0 {
+    axm_ffi_munmap(m.data, m.file_size)
+  } else {
+    free_buf(m.data)
+  }
+  vec_str_free(m.t_names)
+  vec_i64_free(m.t_ndims)
+  vec_i64_free(m.t_ne0)
+  vec_i64_free(m.t_ne1)
+  vec_i64_free(m.t_ne2)
+  vec_i64_free(m.t_ne3)
+  vec_i64_free(m.t_type)
+  vec_i64_free(m.t_offset)
+  map_str_i64_free(m.t_index)
+}
+
+pub fn gguf_find_tensor(m: GgufModel, name: str) -> i64 {
+  if !map_str_i64_has(m.t_index, name) { return -1 }
+  return map_str_i64_get(m.t_index, name)
+}
+
+pub fn gguf_tensor_abs_offset(m: GgufModel, idx: i64) -> i64 {
+  return m.data_offset + vec_i64_get(m.t_offset, idx)
+}
+
+pub fn gguf_tensor_type(m: GgufModel, idx: i64) -> i64 {
+  return vec_i64_get(m.t_type, idx)
+}
+
+pub fn gguf_tensor_ne0(m: GgufModel, idx: i64) -> i64 {
+  return vec_i64_get(m.t_ne0, idx)
+}
+
+pub fn gguf_tensor_ne1(m: GgufModel, idx: i64) -> i64 {
+  return vec_i64_get(m.t_ne1, idx)
+}
+
+pub fn gguf_print_info(m: GgufModel) -> void {
+  let eps_s: str = axm_ffi_f64_to_sci(m.rms_norm_eps as f64)
+  let rope_s: str = axm_ffi_f64_to_str(m.rope_freq_base as f64)
+  let fpath: str = m.path
+  let farch: str = m.arch
+  let fname: str = m.model_name
+  let ftmodel: str = m.tok_model
+  io.print("AXM.cpp GGUF Model Info (Zero-Copy mmap)")
+  io.print("  file:            {fpath}")
+  io.print("  file_size_bytes: {m.file_size}")
+  io.print("  gguf_version:    {m.version}")
+  io.print("  alignment:       {m.alignment}")
+  io.print("  data_offset:     {m.data_offset}")
+  io.print("  kv_count:        {m.kv_count}")
+  io.print("  tensor_count:    {m.tensor_count}")
+  io.print("  architecture:    {farch}")
+  if !str_eq(fname, "") {
+    io.print("  name:            {fname}")
+  }
+  io.print("  context_length:  {m.context_length}")
+  io.print("  embedding_dim:   {m.embedding_length}")
+  io.print("  block_count:     {m.block_count}")
+  io.print("  ffn_length:      {m.feed_forward_length}")
+  io.print("  head_count:      {m.head_count}")
+  io.print("  head_count_kv:   {m.head_count_kv}")
+  io.print("  head_dim:        {m.key_length}")
+  io.print("  rope_dim_count:  {m.rope_dim_count}")
+  io.print("  rope_freq_base:  {rope_s}")
+  io.print("  rms_norm_eps:    {eps_s}")
+  if m.attn_softcap > 0.0 {
+    let ac: str = axm_ffi_f64_to_str(m.attn_softcap as f64)
+    io.print("  attn_softcap:    {ac}")
+  }
+  if m.final_softcap > 0.0 {
+    let fc: str = axm_ffi_f64_to_str(m.final_softcap as f64)
+    io.print("  final_softcap:   {fc}")
+  }
+  io.print("  tok_model:       {ftmodel}")
+  io.print("  vocab_size:      {m.tok_tokens_count}")
+  io.print("  merges_count:    {m.tok_merges_count}")
+  if m.tok_has_bos { io.print("  bos_token_id:    {m.tok_bos_id}") }
+  if m.tok_has_eos { io.print("  eos_token_id:    {m.tok_eos_id}") }
+  if !str_eq(m.tok_chat_template, "") {
+    io.print("  chat_template:   present")
+  }
+
+  # Quantization breakdown across tensors
+  let counts: [i64] = alloc_i64(32)
+  let mut aligned_ok: i64 = 1
+  for i in 0..m.tensor_count {
+    let tid: i64 = vec_i64_get(m.t_type, i)
+    if tid >= 0 && tid < 32 {
+      counts[tid] = counts[tid] + 1
+    }
+    let abs_off: i64 = gguf_tensor_abs_offset(m, i)
+    if m.alignment > 0 && (abs_off % m.alignment) != 0 {
+      aligned_ok = 0
+    }
+    if abs_off >= m.file_size {
+      aligned_ok = 0
+    }
+  }
+  io.print("  quant_breakdown:")
+  for t in 0..32 {
+    if counts[t] > 0 {
+      let tn: str = quant_type_name(t)
+      let tc: i64 = counts[t]
+      io.print("    {tn}: {tc}")
+    }
+  }
+  free_buf(counts)
+  if aligned_ok == 1 {
+    io.print("  mmap_offsets:    VERIFIED")
+  } else {
+    io.print("  mmap_offsets:    UNALIGNED_OR_OOB")
+  }
+}

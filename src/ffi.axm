@@ -1,0 +1,33 @@
+/// AXM.cpp — Shared C11 FFI declarations (minimal OS/libm/bit-cast glue)
+/// License: Apache-2.0
+
+extern "C" fn axm_ffi_mmap_ro(path: str) -> [u8];
+extern "C" fn axm_ffi_file_size(path: str) -> i64;
+extern "C" fn axm_ffi_munmap(ptr: [u8], len: i64) -> i64;
+
+extern "C" fn axm_ffi_expf(x: f32) -> f32;
+extern "C" fn axm_ffi_logf(x: f32) -> f32;
+extern "C" fn axm_ffi_sinf(x: f32) -> f32;
+extern "C" fn axm_ffi_cosf(x: f32) -> f32;
+extern "C" fn axm_ffi_tanhf(x: f32) -> f32;
+extern "C" fn axm_ffi_powf(a: f32, b: f32) -> f32;
+extern "C" fn axm_ffi_sqrtf(x: f32) -> f32;
+
+extern "C" fn axm_ffi_bits_to_f32(bits: u64) -> f32;
+extern "C" fn axm_ffi_f32_to_bits(x: f32) -> u64;
+extern "C" fn axm_ffi_bits_to_f64(bits: u64) -> f64;
+
+extern "C" fn axm_ffi_bytes_to_str(buf: [u8], off: i64, len: i64) -> str;
+extern "C" fn axm_ffi_bytes_eq_str(buf: [u8], off: i64, len: i64, s: str) -> i64;
+extern "C" fn axm_ffi_str_byte_at(s: str, idx: i64) -> i64;
+extern "C" fn axm_ffi_byte_to_str(b: i64) -> str;
+extern "C" fn axm_ffi_str_to_f64(s: str) -> f64;
+extern "C" fn axm_ffi_f64_to_str(v: f64) -> str;
+extern "C" fn axm_ffi_f64_to_sci(v: f64) -> str;
+
+extern "C" fn axm_ffi_stdout_byte(b: i64) -> void;
+extern "C" fn axm_ffi_stdout_bytes(s: str, len: i64) -> void;
+extern "C" fn axm_ffi_stdout_flush() -> void;
+extern "C" fn axm_ffi_stdin_line() -> str;
+extern "C" fn axm_ffi_write_f32_file(path: str, data: [f32], count: i64) -> i64;
+extern "C" fn axm_ffi_set_threads(n: i64) -> void;

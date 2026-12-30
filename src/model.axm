@@ -1,0 +1,527 @@
+/// AXM.cpp — Multi-Architecture Transformer Forward Pass & KV Cache (Pure AXM-LANG)
+/// Auto-dispatches: Llama 2/3.x/Mistral, Qwen 2.5/3 (QKV bias + QK-Norm), Gemma 1/2/3.
+/// Zero per-token malloc/free: all activations & KV cache live in TensorArena.
+/// License: Apache-2.0
+
+import "src/ffi.axm"
+import "src/quant.axm"
+import "src/gguf.axm"
+import "src/tensor.axm"
+
+pub fn arch_llama() -> i64 { return 0 }
+pub fn arch_qwen2() -> i64 { return 1 }
+pub fn arch_qwen3() -> i64 { return 2 }
+pub fn arch_gemma() -> i64 { return 3 }
+
+/// Clean contiguous KV cache baseline: [layer][pos][kv_head][head_dim].
+/// Isolated behind kv_store / kv_score_k / kv_accum_v for Phase 2 Paged Prefix swap.
+pub struct KvCache {
+  n_layers: i64,
+  ctx_size: i64,
+  n_kv_heads: i64,
+  head_dim: i64,
+  kv_dim: i64,
+  use_f16: bool,
+  k_f32: [f32],
+  v_f32: [f32],
+  k_f16: [u8],
+  v_f16: [u8],
+}
+
+fn kv_cache_new(ta: TensorArena, n_layers: i64, ctx_size: i64, n_kv_heads: i64, head_dim: i64, use_f16: bool) -> KvCache {
+  let kv_dim: i64 = n_kv_heads * head_dim
+  let total: i64 = n_layers * ctx_size * kv_dim
+  if use_f16 {
+    return KvCache {
+      n_layers: n_layers,
+      ctx_size: ctx_size,
+      n_kv_heads: n_kv_heads,
+      head_dim: head_dim,
+      kv_dim: kv_dim,
+      use_f16: true,
+      k_f32: tarena_alloc_f32(ta, 16),
+      v_f32: tarena_alloc_f32(ta, 16),
+      k_f16: tarena_alloc_u8(ta, total * 2),
+      v_f16: tarena_alloc_u8(ta, total * 2),
+    }
+  }
+  return KvCache {
+    n_layers: n_layers,
+    ctx_size: ctx_size,
+    n_kv_heads: n_kv_heads,
+    head_dim: head_dim,
+    kv_dim: kv_dim,
+    use_f16: false,
+    k_f32: tarena_alloc_f32(ta, total),
+    v_f32: tarena_alloc_f32(ta, total),
+    k_f16: tarena_alloc_u8(ta, 64),
+    v_f16: tarena_alloc_u8(ta, 64),
+  }
+}
+
+fn kv_store(kv: KvCache, layer: i64, pos: i64, k_vec: [f32], v_vec: [f32]) -> void {
+  let base: i64 = (layer * kv.ctx_size + pos) * kv.kv_dim
+  if kv.use_f16 {
+    for i in 0..kv.kv_dim {
+      let hk: u64 = f32_to_fp16(k_vec[i])
+      let hv: u64 = f32_to_fp16(v_vec[i])
+      let bo: i64 = (base + i) * 2
+      kv.k_f16[bo] = (hk & 255) as u8
+      kv.k_f16[bo + 1] = ((hk >> 8) & 255) as u8
+      kv.v_f16[bo] = (hv & 255) as u8
+      kv.v_f16[bo + 1] = ((hv >> 8) & 255) as u8
+    }
+  } else {
+    for i in 0..kv.kv_dim {
+      kv.k_f32[base + i] = k_vec[i]
+      kv.v_f32[base + i] = v_vec[i]
+    }
+  }
+}
+
+fn kv_dot_k(kv: KvCache, layer: i64, pos: i64, kv_head: i64, q_vec: [f32], q_off: i64) -> f32 {
+  let base: i64 = (layer * kv.ctx_size + pos) * kv.kv_dim + kv_head * kv.head_dim
+  let mut dot: f64 = 0.0
+  if kv.use_f16 {
+    for d in 0..kv.head_dim {
+      let kf: f64 = read_f16_le(kv.k_f16, (base + d) * 2) as f64
+      dot = dot + (q_vec[q_off + d] as f64) * kf
+    }
+  } else {
+    for d in 0..kv.head_dim {
+      dot = dot + (q_vec[q_off + d] as f64) * (kv.k_f32[base + d] as f64)
+    }
+  }
+  return dot as f32
+}
+
+fn kv_accum_v(kv: KvCache, layer: i64, pos: i64, kv_head: i64, weight: f32, out_vec: [f32], out_off: i64) -> void {
+  let base: i64 = (layer * kv.ctx_size + pos) * kv.kv_dim + kv_head * kv.head_dim
+  if kv.use_f16 {
+    for d in 0..kv.head_dim {
+      let vf: f32 = read_f16_le(kv.v_f16, (base + d) * 2)
+      out_vec[out_off + d] = out_vec[out_off + d] + weight * vf
+    }
+  } else {
+    for d in 0..kv.head_dim {
+      out_vec[out_off + d] = out_vec[out_off + d] + weight * kv.v_f32[base + d]
+    }
+  }
+}
+
+pub struct TransformerModel {
+  valid: bool,
+  arch_id: i64,
+  dim: i64,
+  hidden_dim: i64,
+  n_layers: i64,
+  n_heads: i64,
+  n_kv_heads: i64,
+  head_dim: i64,
+  q_dim: i64,
+  kv_dim: i64,
+  rope_dim: i64,
+  vocab_size: i64,
+  ctx_size: i64,
+  rms_eps: f32,
+  rope_freq_base: f32,
+  norm_offset: f32,
+  embed_scale: f32,
+  rope_neox: bool,
+  use_geglu: bool,
+  attn_softcap: f32,
+  final_softcap: f32,
+
+  # Cached tensor indices (-1 if absent)
+  t_embd: i64,
+  t_out_norm: i64,
+  t_output: i64,
+  l_attn_norm: VecI64,
+  l_wq: VecI64,
+  l_wk: VecI64,
+  l_wv: VecI64,
+  l_wo: VecI64,
+  l_bq: VecI64,
+  l_bk: VecI64,
+  l_bv: VecI64,
+  l_q_norm: VecI64,
+  l_k_norm: VecI64,
+  l_post_attn_norm: VecI64,
+  l_ffn_norm: VecI64,
+  l_wgate: VecI64,
+  l_wup: VecI64,
+  l_wdown: VecI64,
+  l_post_ffw_norm: VecI64,
+
+  # Deterministic pre-allocated activation arena & KV cache
+  arena: TensorArena,
+  kv: KvCache,
+  buf_x: [f32],
+  buf_xb: [f32],
+  buf_xb2: [f32],
+  buf_q: [f32],
+  buf_k: [f32],
+  buf_v: [f32],
+  buf_att: [f32],
+  buf_hb: [f32],
+  buf_hb2: [f32],
+  buf_logits: [f32],
+  buf_probs: [f32],
+  buf_idxs: [i64],
+}
+
+fn layer_tensor_name(layer: i64, suffix: str) -> str {
+  let sb: StrBuf = strbuf_with_capacity(64)
+  strbuf_push(sb, "blk.")
+  strbuf_push_i64(sb, layer)
+  strbuf_push(sb, ".")
+  strbuf_push(sb, suffix)
+  let out: str = strbuf_finish(sb)
+  strbuf_free(sb)
+  return out
+}
+
+pub fn detect_arch_id(arch: str) -> i64 {
+  if str_eq(arch, "qwen2") { return arch_qwen2() }
+  if str_eq(arch, "qwen3") { return arch_qwen3() }
+  if str_eq(arch, "gemma") || str_eq(arch, "gemma2") || str_eq(arch, "gemma3") { return arch_gemma() }
+  return arch_llama()
+}
+
+pub fn model_init(g: GgufModel, ctx_override: i64, max_ram_mb: i64, kv_f16: bool) -> TransformerModel {
+  let arch_id: i64 = detect_arch_id(g.arch)
+  let dim: i64 = g.embedding_length
+  let hidden_dim: i64 = g.feed_forward_length
+  let n_layers: i64 = g.block_count
+  let n_heads: i64 = g.head_count
+  let mut n_kv_heads: i64 = g.head_count_kv
+  if n_kv_heads <= 0 { n_kv_heads = n_heads }
+  let mut head_dim: i64 = g.key_length
+  if head_dim <= 0 && n_heads > 0 { head_dim = dim / n_heads }
+  let q_dim: i64 = n_heads * head_dim
+  let kv_dim: i64 = n_kv_heads * head_dim
+  let mut rope_dim: i64 = g.rope_dim_count
+  if rope_dim <= 0 || rope_dim > head_dim { rope_dim = head_dim }
+
+  let t_embd: i64 = gguf_find_tensor(g, "token_embd.weight")
+  let t_out_norm: i64 = gguf_find_tensor(g, "output_norm.weight")
+  let mut t_output: i64 = gguf_find_tensor(g, "output.weight")
+  if t_output < 0 {
+    # Tied embeddings (e.g., Gemma, Llama 3.2 1B/3B, Qwen 2.5 0.5B)
+    t_output = t_embd
+  }
+
+  let mut vocab_size: i64 = g.tok_tokens_count
+  if t_output >= 0 && gguf_tensor_ne1(g, t_output) > 0 {
+    vocab_size = gguf_tensor_ne1(g, t_output)
+  }
+
+  let mut ctx_size: i64 = g.context_length
+  if ctx_size <= 0 { ctx_size = 512 }
+  if ctx_override > 0 && ctx_override < ctx_size {
+    ctx_size = ctx_override
+  } else if ctx_override > 0 && g.context_length <= 0 {
+    ctx_size = ctx_override
+  } else if ctx_override > 0 {
+    ctx_size = ctx_override
+  }
+
+  let mut norm_offset: f32 = 0.0 as f32
+  let mut embed_scale: f32 = 1.0 as f32
+  let mut rope_neox: bool = false
+  let mut use_geglu: bool = false
+  if arch_id == arch_qwen2() || arch_id == arch_qwen3() {
+    rope_neox = true
+  } else if arch_id == arch_gemma() {
+    rope_neox = true
+    norm_offset = 1.0 as f32
+    embed_scale = sqrt(dim as f64) as f32
+    use_geglu = true
+  }
+
+  # Compute exact arena requirement and enforce --max-ram-mb
+  let mut kv_elem_bytes: i64 = 4
+  if kv_f16 { kv_elem_bytes = 2 }
+  let kv_bytes: i64 = 2 * n_layers * ctx_size * kv_dim * kv_elem_bytes
+  let act_bytes: i64 = (dim * 4 + q_dim * 2 + kv_dim * 2 + n_heads * ctx_size + hidden_dim * 2 + vocab_size * 3) * 8 + 65536
+  let needed_mb: i64 = (kv_bytes + act_bytes) / (1024 * 1024) + 2
+  let mut budget_mb: i64 = max_ram_mb
+  if budget_mb <= 0 {
+    budget_mb = needed_mb + 16
+  } else if budget_mb < needed_mb {
+    sys_eprintln("error: requested --max-ram-mb is smaller than KV cache + activations budget")
+  }
+
+  let ta: TensorArena = tarena_new(budget_mb)
+  let kv: KvCache = kv_cache_new(ta, n_layers, ctx_size, n_kv_heads, head_dim, kv_f16)
+
+  let mut xb_sz: i64 = dim
+  if q_dim > xb_sz { xb_sz = q_dim }
+
+  let l_attn_norm: VecI64 = vec_i64_new()
+  let l_wq: VecI64 = vec_i64_new()
+  let l_wk: VecI64 = vec_i64_new()
+  let l_wv: VecI64 = vec_i64_new()
+  let l_wo: VecI64 = vec_i64_new()
+  let l_bq: VecI64 = vec_i64_new()
+  let l_bk: VecI64 = vec_i64_new()
+  let l_bv: VecI64 = vec_i64_new()
+  let l_q_norm: VecI64 = vec_i64_new()
+  let l_k_norm: VecI64 = vec_i64_new()
+  let l_post_attn_norm: VecI64 = vec_i64_new()
+  let l_ffn_norm: VecI64 = vec_i64_new()
+  let l_wgate: VecI64 = vec_i64_new()
+  let l_wup: VecI64 = vec_i64_new()
+  let l_wdown: VecI64 = vec_i64_new()
+  let l_post_ffw_norm: VecI64 = vec_i64_new()
+
+  for l in 0..n_layers {
+    vec_i64_push(l_attn_norm, gguf_find_tensor(g, layer_tensor_name(l, "attn_norm.weight")))
+    vec_i64_push(l_wq, gguf_find_tensor(g, layer_tensor_name(l, "attn_q.weight")))
+    vec_i64_push(l_wk, gguf_find_tensor(g, layer_tensor_name(l, "attn_k.weight")))
+    vec_i64_push(l_wv, gguf_find_tensor(g, layer_tensor_name(l, "attn_v.weight")))
+    vec_i64_push(l_wo, gguf_find_tensor(g, layer_tensor_name(l, "attn_output.weight")))
+    vec_i64_push(l_bq, gguf_find_tensor(g, layer_tensor_name(l, "attn_q.bias")))
+    vec_i64_push(l_bk, gguf_find_tensor(g, layer_tensor_name(l, "attn_k.bias")))
+    vec_i64_push(l_bv, gguf_find_tensor(g, layer_tensor_name(l, "attn_v.bias")))
+    vec_i64_push(l_q_norm, gguf_find_tensor(g, layer_tensor_name(l, "attn_q_norm.weight")))
+    vec_i64_push(l_k_norm, gguf_find_tensor(g, layer_tensor_name(l, "attn_k_norm.weight")))
+    vec_i64_push(l_post_attn_norm, gguf_find_tensor(g, layer_tensor_name(l, "post_attention_norm.weight")))
+    vec_i64_push(l_ffn_norm, gguf_find_tensor(g, layer_tensor_name(l, "ffn_norm.weight")))
+    vec_i64_push(l_wgate, gguf_find_tensor(g, layer_tensor_name(l, "ffn_gate.weight")))
+    vec_i64_push(l_wup, gguf_find_tensor(g, layer_tensor_name(l, "ffn_up.weight")))
+    vec_i64_push(l_wdown, gguf_find_tensor(g, layer_tensor_name(l, "ffn_down.weight")))
+    vec_i64_push(l_post_ffw_norm, gguf_find_tensor(g, layer_tensor_name(l, "post_ffw_norm.weight")))
+  }
+
+  let valid: bool = g.valid && t_embd >= 0 && t_out_norm >= 0 && t_output >= 0 && dim > 0 && n_layers > 0 && n_heads > 0
+  return TransformerModel {
+    valid: valid,
+    arch_id: arch_id,
+    dim: dim,
+    hidden_dim: hidden_dim,
+    n_layers: n_layers,
+    n_heads: n_heads,
+    n_kv_heads: n_kv_heads,
+    head_dim: head_dim,
+    q_dim: q_dim,
+    kv_dim: kv_dim,
+    rope_dim: rope_dim,
+    vocab_size: vocab_size,
+    ctx_size: ctx_size,
+    rms_eps: g.rms_norm_eps,
+    rope_freq_base: g.rope_freq_base,
+    norm_offset: norm_offset,
+    embed_scale: embed_scale,
+    rope_neox: rope_neox,
+    use_geglu: use_geglu,
+    attn_softcap: g.attn_softcap,
+    final_softcap: g.final_softcap,
+    t_embd: t_embd,
+    t_out_norm: t_out_norm,
+    t_output: t_output,
+    l_attn_norm: l_attn_norm,
+    l_wq: l_wq,
+    l_wk: l_wk,
+    l_wv: l_wv,
+    l_wo: l_wo,
+    l_bq: l_bq,
+    l_bk: l_bk,
+    l_bv: l_bv,
+    l_q_norm: l_q_norm,
+    l_k_norm: l_k_norm,
+    l_post_attn_norm: l_post_attn_norm,
+    l_ffn_norm: l_ffn_norm,
+    l_wgate: l_wgate,
+    l_wup: l_wup,
+    l_wdown: l_wdown,
+    l_post_ffw_norm: l_post_ffw_norm,
+    arena: ta,
+    kv: kv,
+    buf_x: tarena_alloc_f32(ta, dim),
+    buf_xb: tarena_alloc_f32(ta, xb_sz),
+    buf_xb2: tarena_alloc_f32(ta, xb_sz),
+    buf_q: tarena_alloc_f32(ta, q_dim),
+    buf_k: tarena_alloc_f32(ta, kv_dim),
+    buf_v: tarena_alloc_f32(ta, kv_dim),
+    buf_att: tarena_alloc_f32(ta, n_heads * ctx_size),
+    buf_hb: tarena_alloc_f32(ta, hidden_dim),
+    buf_hb2: tarena_alloc_f32(ta, hidden_dim),
+    buf_logits: tarena_alloc_f32(ta, vocab_size),
+    buf_probs: tarena_alloc_f32(ta, vocab_size),
+    buf_idxs: alloc_i64(vocab_size),
+  }
+}
+
+pub fn model_free(m: TransformerModel) -> void {
+  vec_i64_free(m.l_attn_norm)
+  vec_i64_free(m.l_wq)
+  vec_i64_free(m.l_wk)
+  vec_i64_free(m.l_wv)
+  vec_i64_free(m.l_wo)
+  vec_i64_free(m.l_bq)
+  vec_i64_free(m.l_bk)
+  vec_i64_free(m.l_bv)
+  vec_i64_free(m.l_q_norm)
+  vec_i64_free(m.l_k_norm)
+  vec_i64_free(m.l_post_attn_norm)
+  vec_i64_free(m.l_ffn_norm)
+  vec_i64_free(m.l_wgate)
+  vec_i64_free(m.l_wup)
+  vec_i64_free(m.l_wdown)
+  vec_i64_free(m.l_post_ffw_norm)
+  free_buf(m.buf_idxs)
+  tarena_free(m.arena)
+}
+
+fn matvec_tensor(out: [f32], g: GgufModel, tidx: i64, x: [f32]) -> void {
+  let off: i64 = gguf_tensor_abs_offset(g, tidx)
+  let gtype: i64 = gguf_tensor_type(g, tidx)
+  let cols: i64 = gguf_tensor_ne0(g, tidx)
+  let rows: i64 = gguf_tensor_ne1(g, tidx)
+  matvec_quant(out, g.data, off, gtype, rows, cols, x)
+}
+
+fn add_bias_tensor(out: [f32], g: GgufModel, tidx: i64, n: i64) -> void {
+  if tidx < 0 { return }
+  add_bias_quant(out, g.data, gguf_tensor_abs_offset(g, tidx), gguf_tensor_type(g, tidx), n)
+}
+
+/// Forward one token at sequence position `pos`, writing logits into m.buf_logits.
+/// Zero heap allocations during decode loop.
+pub fn model_forward(m: TransformerModel, g: GgufModel, token_id: i64, pos: i64) -> void {
+  # 1. Zero-copy token embedding lookup + optional Gemma sqrt(dim) scaling
+  let embd_tid: i64 = gguf_tensor_type(g, m.t_embd)
+  let embd_rb: i64 = quant_row_bytes(embd_tid, m.dim)
+  let embd_off: i64 = gguf_tensor_abs_offset(g, m.t_embd) + token_id * embd_rb
+  dequant_row(g.data, embd_off, embd_tid, m.buf_x, m.dim)
+  if m.embed_scale != (1.0 as f32) {
+    vec_scale_inplace(m.buf_x, m.embed_scale, m.dim)
+  }
+
+  let kv_mul: i64 = m.n_heads / m.n_kv_heads
+  let att_scale: f32 = (1.0 / sqrt(m.head_dim as f64)) as f32
+
+  # 2. Transformer layers
+  for l in 0..m.n_layers {
+    # Attention RMSNorm
+    let an_idx: i64 = vec_i64_get(m.l_attn_norm, l)
+    rmsnorm_quant(m.buf_xb, m.buf_x, g.data, gguf_tensor_abs_offset(g, an_idx), gguf_tensor_type(g, an_idx), m.dim, m.rms_eps, m.norm_offset)
+
+    # Q, K, V projections (+ optional biases for Qwen2)
+    matvec_tensor(m.buf_q, g, vec_i64_get(m.l_wq, l), m.buf_xb)
+    matvec_tensor(m.buf_k, g, vec_i64_get(m.l_wk, l), m.buf_xb)
+    matvec_tensor(m.buf_v, g, vec_i64_get(m.l_wv, l), m.buf_xb)
+    add_bias_tensor(m.buf_q, g, vec_i64_get(m.l_bq, l), m.q_dim)
+    add_bias_tensor(m.buf_k, g, vec_i64_get(m.l_bk, l), m.kv_dim)
+    add_bias_tensor(m.buf_v, g, vec_i64_get(m.l_bv, l), m.kv_dim)
+
+    # Optional QK-Norm (Qwen3)
+    let qn_idx: i64 = vec_i64_get(m.l_q_norm, l)
+    if qn_idx >= 0 {
+      let qn_off: i64 = gguf_tensor_abs_offset(g, qn_idx)
+      let qn_tid: i64 = gguf_tensor_type(g, qn_idx)
+      for h in 0..m.n_heads {
+        rmsnorm_head_inplace(m.buf_q, h * m.head_dim, g.data, qn_off, qn_tid, m.head_dim, m.rms_eps, m.norm_offset)
+      }
+    }
+    let kn_idx: i64 = vec_i64_get(m.l_k_norm, l)
+    if kn_idx >= 0 {
+      let kn_off: i64 = gguf_tensor_abs_offset(g, kn_idx)
+      let kn_tid: i64 = gguf_tensor_type(g, kn_idx)
+      for h in 0..m.n_kv_heads {
+        rmsnorm_head_inplace(m.buf_k, h * m.head_dim, g.data, kn_off, kn_tid, m.head_dim, m.rms_eps, m.norm_offset)
+      }
+    }
+
+    # RoPE (interleaved for Llama, Neox half-split for Qwen/Gemma)
+    rope_apply(m.buf_q, m.n_heads, m.head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
+    rope_apply(m.buf_k, m.n_kv_heads, m.head_dim, m.rope_dim, pos, m.rope_freq_base, m.rope_neox)
+
+    # Store K and V into contiguous KV cache
+    kv_store(m.kv, l, pos, m.buf_k, m.buf_v)
+
+    # Grouped-Query Attention (GQA)
+    let seq_len: i64 = pos + 1
+    for h in 0..m.n_heads {
+      let q_off: i64 = h * m.head_dim
+      let kvh: i64 = h / kv_mul
+      let att_off: i64 = h * m.ctx_size
+      for t in 0..seq_len {
+        let mut sc: f32 = kv_dot_k(m.kv, l, t, kvh, m.buf_q, q_off) * att_scale
+        if m.attn_softcap > 0.0 {
+          sc = axm_ffi_tanhf(sc / m.attn_softcap) * m.attn_softcap
+        }
+        m.buf_att[att_off + t] = sc
+      }
+      # Stable softmax over [0..seq_len]
+      let mut max_s: f32 = m.buf_att[att_off]
+      for t in 1..seq_len {
+        if m.buf_att[att_off + t] > max_s {
+          max_s = m.buf_att[att_off + t]
+        }
+      }
+      let mut sum_e: f64 = 0.0
+      for t in 0..seq_len {
+        let e: f32 = axm_ffi_expf(m.buf_att[att_off + t] - max_s)
+        m.buf_att[att_off + t] = e
+        sum_e = sum_e + (e as f64)
+      }
+      let inv_s: f32 = (1.0 / sum_e) as f32
+      for t in 0..seq_len {
+        m.buf_att[att_off + t] = m.buf_att[att_off + t] * inv_s
+      }
+      # Weighted sum of V
+      for d in 0..m.head_dim {
+        m.buf_xb[q_off + d] = 0.0 as f32
+      }
+      for t in 0..seq_len {
+        kv_accum_v(m.kv, l, t, kvh, m.buf_att[att_off + t], m.buf_xb, q_off)
+      }
+    }
+
+    # Attention output projection
+    matvec_tensor(m.buf_xb2, g, vec_i64_get(m.l_wo, l), m.buf_xb)
+    let pan_idx: i64 = vec_i64_get(m.l_post_attn_norm, l)
+    if pan_idx >= 0 {
+      rmsnorm_quant(m.buf_xb, m.buf_xb2, g.data, gguf_tensor_abs_offset(g, pan_idx), gguf_tensor_type(g, pan_idx), m.dim, m.rms_eps, m.norm_offset)
+      vec_add_inplace(m.buf_x, m.buf_xb, m.dim)
+    } else {
+      vec_add_inplace(m.buf_x, m.buf_xb2, m.dim)
+    }
+
+    # FFN RMSNorm
+    let fn_idx: i64 = vec_i64_get(m.l_ffn_norm, l)
+    rmsnorm_quant(m.buf_xb, m.buf_x, g.data, gguf_tensor_abs_offset(g, fn_idx), gguf_tensor_type(g, fn_idx), m.dim, m.rms_eps, m.norm_offset)
+
+    # Gate & Up projections -> SwiGLU (Llama/Qwen) or GeGLU (Gemma)
+    matvec_tensor(m.buf_hb, g, vec_i64_get(m.l_wgate, l), m.buf_xb)
+    matvec_tensor(m.buf_hb2, g, vec_i64_get(m.l_wup, l), m.buf_xb)
+    if m.use_geglu {
+      geglu(m.buf_hb, m.buf_hb, m.buf_hb2, m.hidden_dim)
+    } else {
+      swiglu(m.buf_hb, m.buf_hb, m.buf_hb2, m.hidden_dim)
+    }
+
+    # Down projection + optional post-FFN norm + residual
+    matvec_tensor(m.buf_xb2, g, vec_i64_get(m.l_wdown, l), m.buf_hb)
+    let pfn_idx: i64 = vec_i64_get(m.l_post_ffw_norm, l)
+    if pfn_idx >= 0 {
+      rmsnorm_quant(m.buf_xb, m.buf_xb2, g.data, gguf_tensor_abs_offset(g, pfn_idx), gguf_tensor_type(g, pfn_idx), m.dim, m.rms_eps, m.norm_offset)
+      vec_add_inplace(m.buf_x, m.buf_xb, m.dim)
+    } else {
+      vec_add_inplace(m.buf_x, m.buf_xb2, m.dim)
+    }
+  }
+
+  # 3. Final RMSNorm & LM head logits projection
+  rmsnorm_quant(m.buf_xb, m.buf_x, g.data, gguf_tensor_abs_offset(g, m.t_out_norm), gguf_tensor_type(g, m.t_out_norm), m.dim, m.rms_eps, m.norm_offset)
+  matvec_tensor(m.buf_logits, g, m.t_output, m.buf_xb)
+
+  # Optional final logit softcapping (Gemma 2)
+  if m.final_softcap > 0.0 {
+    for i in 0..m.vocab_size {
+      m.buf_logits[i] = axm_ffi_tanhf(m.buf_logits[i] / m.final_softcap) * m.final_softcap
+    }
+  }
+}
