@@ -1,31 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# AXM.cpp one-line installer (Linux / macOS)
+# AXM.cpp one-line installer (Linux / macOS / Android Termux)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/hackoilll000/axm.cpp/main/install.sh | bash
 # Optional env vars:
-#   AXMCPP_VERSION=v0.3.0
+#   AXMCPP_VERSION=v0.6.0
 #   AXMCPP_INSTALL_DIR=$HOME/.local/bin
 #   AXMCPP_REPO=hackoilll000/axm.cpp
 #   AXMCPP_FROM_SOURCE=1
 
 REPO="${AXMCPP_REPO:-hackoilll000/axm.cpp}"
-VERSION="${AXMCPP_VERSION:-latest}"
+VERSION="${AXMCPP_VERSION:-v0.6.0}"
 INSTALL_DIR="${AXMCPP_INSTALL_DIR:-$HOME/.local/bin}"
 FROM_SOURCE="${AXMCPP_FROM_SOURCE:-0}"
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 
-case "$OS" in
-  linux)  PLATFORM="linux" ;;
-  darwin) PLATFORM="macos" ;;
-  *)
-    echo "error: unsupported OS '$OS' (use install.ps1 on Windows)" >&2
-    exit 1
-    ;;
-esac
+if [[ -n "${ANDROID_ROOT:-}" || -n "${TERMUX_VERSION:-}" || "$OS" == *"android"* ]]; then
+  PLATFORM="android"
+elif [[ "$OS" == "linux" ]]; then
+  PLATFORM="linux"
+elif [[ "$OS" == "darwin" ]]; then
+  PLATFORM="macos"
+else
+  echo "error: unsupported OS '$OS' (use install.ps1 on Windows)" >&2
+  exit 1
+fi
 
 case "$ARCH" in
   x86_64|amd64) ARCH_TAG="x86_64" ;;
@@ -36,7 +38,6 @@ case "$ARCH" in
     ;;
 esac
 
-ASSET="axmcpp-${PLATFORM}-${ARCH_TAG}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -45,24 +46,24 @@ verify_sha256() {
   local sums="$2"
   local name="$3"
   local expected actual
-  expected="$(grep " ${name}\$" "$sums" | awk '{print $1}' | head -n1 || true)"
+  expected="$(grep -E " (\./)?${name}\$" "$sums" | awk '{print $1}' | head -n1 || true)"
   if [[ -z "$expected" ]]; then
-    echo "warning: checksum entry for ${name} not found; skipping SHA-256 verification" >&2
-    return 0
+    echo "error: checksum entry for ${name} not found in SHA256SUMS.txt" >&2
+    exit 1
   fi
   if command -v sha256sum >/dev/null 2>&1; then
     actual="$(sha256sum "$file" | awk '{print $1}')"
   elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$file" | awk '{print $1}')"
   else
-    echo "warning: neither sha256sum nor shasum found; skipping SHA-256 verification" >&2
-    return 0
+    echo "error: neither sha256sum nor shasum found; refusing unverified binary install" >&2
+    exit 1
   fi
   if [[ "$actual" != "$expected" ]]; then
     echo "error: SHA-256 mismatch for ${name} (expected ${expected}, got ${actual})" >&2
     exit 1
   fi
-  echo "Verified SHA-256 for ${name}"
+  echo "Verified SHA-256 for ${name}: ${actual}"
 }
 
 mkdir -p "$INSTALL_DIR"
@@ -70,23 +71,31 @@ mkdir -p "$INSTALL_DIR"
 if [[ "$FROM_SOURCE" != "1" ]] && command -v curl >/dev/null 2>&1; then
   if [[ "$VERSION" == "latest" ]]; then
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
+    CANDIDATES=("axmcpp-${PLATFORM}-${ARCH_TAG}")
   else
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+    CANDIDATES=(
+      "axmcpp-${VERSION}-${PLATFORM}-${ARCH_TAG}"
+      "axmcpp-${PLATFORM}-${ARCH_TAG}"
+    )
   fi
-  echo "Downloading ${ASSET} from ${BASE_URL}..."
-  if curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}" 2>/dev/null; then
-    if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
+
+  for ASSET in "${CANDIDATES[@]}"; do
+    echo "Trying ${BASE_URL}/${ASSET}..."
+    if curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}" 2>/dev/null; then
+      if ! curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
+        echo "error: SHA256SUMS.txt missing from release ${VERSION}; refusing unverified install" >&2
+        exit 1
+      fi
       verify_sha256 "${TMP_DIR}/${ASSET}" "${TMP_DIR}/SHA256SUMS.txt" "$ASSET"
-    else
-      echo "warning: SHA256SUMS.txt not published for this release; install continuing" >&2
+      chmod +x "${TMP_DIR}/${ASSET}"
+      mv -f "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/axmcpp"
+      echo "Installed axmcpp to ${INSTALL_DIR}/axmcpp"
+      "${INSTALL_DIR}/axmcpp" --help | head -n 1 || true
+      exit 0
     fi
-    chmod +x "${TMP_DIR}/${ASSET}"
-    mv -f "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/axmcpp"
-    echo "Installed axmcpp to ${INSTALL_DIR}/axmcpp"
-    "${INSTALL_DIR}/axmcpp" --help | head -n 1 || true
-    exit 0
-  fi
-  echo "Prebuilt release asset not found; falling back to source build..."
+  done
+  echo "Prebuilt release asset not found for ${PLATFORM}-${ARCH_TAG}; falling back to source build..."
 fi
 
 if [[ -f "scripts/build.sh" && -f "src/main.axm" ]]; then
@@ -100,12 +109,8 @@ fi
 
 echo "Cloning https://github.com/${REPO}.git..."
 git clone --depth 1 "https://github.com/${REPO}.git" "${TMP_DIR}/axm.cpp"
-if ! command -v axmc >/dev/null 2>&1 && [[ ! -x /tmp/AXM-LANG/release/axmc ]]; then
-  echo "Cloning AXM-LANG compiler (hackoilll000/AXM-LANG)..."
-  git clone --depth 1 https://github.com/hackoilll000/AXM-LANG.git /tmp/AXM-LANG
-fi
 (cd "${TMP_DIR}/axm.cpp" && bash scripts/build.sh)
 cp -f "${TMP_DIR}/axm.cpp/build/axmcpp" "${INSTALL_DIR}/axmcpp"
 chmod +x "${INSTALL_DIR}/axmcpp"
 echo "Installed axmcpp to ${INSTALL_DIR}/axmcpp"
-echo "Ensure ${INSTALL_DIR} is on your PATH."
+echo "Ensure ${INSTALL_DIR} is on your PATH (e.g. export PATH=\"\$HOME/.local/bin:\$PATH\")."

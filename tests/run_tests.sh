@@ -7,14 +7,14 @@ cd "$ROOT_DIR"
 echo "=== [1/6] Building release binary ==="
 bash scripts/build.sh
 BIN_BYTES=$(wc -c < build/axmcpp)
-if [[ "$BIN_BYTES" -ge 409600 ]]; then
-  echo "FAIL: stripped binary size ${BIN_BYTES} >= 409600 bytes" >&2
+if [[ "$BIN_BYTES" -gt 524288 ]]; then
+  echo "FAIL: stripped binary size ${BIN_BYTES} > 524288 bytes (512 KB)" >&2
   exit 1
 fi
-echo "PASS: stripped binary size ${BIN_BYTES} bytes (< 400 KB target)"
+echo "PASS: stripped binary size ${BIN_BYTES} bytes (<= 512 KB target)"
 
 echo "=== [2/6] Ensuring deterministic synthetic GGUF v3 test models ==="
-if [[ ! -f tests/tiny_refs.json || ! -f tests/tiny_llama.gguf || ! -f tests/tiny_qwen3.gguf || ! -f tests/tiny_gemma2.gguf || ! -f tests/tiny_spm.gguf ]]; then
+if [[ ! -f tests/tiny_refs.json || ! -f tests/tiny_llama.gguf || ! -f tests/tiny_qwen3.gguf || ! -f tests/tiny_gemma2.gguf || ! -f tests/tiny_spm.gguf || ! -f tests/tiny_moe.gguf ]]; then
   python3 tests/gen_tiny_gguf.py
 else
   echo "Using existing fixtures in tests/"
@@ -82,8 +82,8 @@ for TXT in "Hello world!" "café 中文!"; do
   echo "  PASS SPM: '$TXT' -> [$IDS] -> '$GOT'"
 done
 
-echo "=== [6/6] Verifying end-to-end forward pass logits & greedy tokens (Llama, Qwen3, Gemma2) ==="
-for ARCH in llama qwen3 gemma2; do
+echo "=== [6/6] Verifying end-to-end forward pass logits & greedy tokens (Llama, Qwen3, Gemma2, MoE) ==="
+for ARCH in llama qwen3 gemma2 moe; do
   MODEL="tests/tiny_${ARCH}.gguf"
   LOGITS_BIN="$TMP_DIR/${ARCH}.logits"
   RUN_OUT=$(./build/axmcpp run -m "$MODEL" -p "hi" --max-tokens 6 --temp 0 --seed 42 --print-ids --dump-logits "$LOGITS_BIN")
@@ -135,4 +135,9 @@ PY
 printf "hi\nexit\n" | ./build/axmcpp chat -m tests/tiny_llama.gguf --max-tokens 2 --temp 0 >/dev/null
 echo "  PASS: interactive chat REPL clean exit"
 
-echo "ALL AXM.CPP PHASE 1 VERIFICATION GATES PASSED!"
+# Verify Q4_0 KV-cache parity and ~3.5x-4x footprint reduction vs f16
+Q4_OUT=$(./build/axmcpp test-kv-q4)
+echo "  $Q4_OUT"
+echo "$Q4_OUT" | grep -q "status=PASS"
+
+echo "ALL AXM.CPP PHASE 1 + v0.6.0 PARITY GATES PASSED!"

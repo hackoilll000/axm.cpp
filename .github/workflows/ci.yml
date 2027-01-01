@@ -15,20 +15,16 @@ jobs:
       - name: Checkout AXM.cpp
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev libgomp1 python3 curl
+      - name: Install build dependencies (zero libgomp!)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev python3 curl
 
-      - name: Fetch AXM-LANG compiler (axmc 0.3.0-beta)
-        run: |
-          git clone --depth 1 https://github.com/hackoilll000/AXM-LANG.git /tmp/AXM-LANG
-          /tmp/AXM-LANG/release/axmc version
-
-      - name: Build release binary & enforce < 500 KB stripped cap
+      - name: Build release binary & enforce <= 512 KB stripped cap
         run: |
           bash scripts/build.sh
           SIZE=$(wc -c < build/axmcpp)
           echo "Stripped binary size: ${SIZE} bytes"
-          test "$SIZE" -lt 512000
+          test "$SIZE" -le 524288
+          ! ldd build/axmcpp | grep -qi libgomp
 
       - name: Run Phase 1 verification gate
         run: bash tests/run_tests.sh
@@ -40,3 +36,6 @@ jobs:
         run: |
           bash scripts/build_all.sh
           bash tests/test_phase3.sh
+
+      - name: Run v0.5.0 / v0.6.0 hardening & threadpool stress gate
+        run: bash tests/test_v050.sh

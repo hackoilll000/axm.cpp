@@ -168,7 +168,7 @@ fn batch_forward_verify_seq(
       for d in 0..q_dim { ws.q_tmp[d] = ws.q[q_base + d] }
       flash_attn_all_heads(
         pool, bt, 0, l, pos + 1, m.n_heads, m.n_kv_heads,
-        ws.q_tmp, ws.o_tmp, m.attn_softcap, 0,
+        ws.q_tmp, ws.o_tmp, m.attn_softcap, 0, 0,
         ws.tile_scores, ws.o_acc
       )
       let xb_base: i64 = a * ws.dim

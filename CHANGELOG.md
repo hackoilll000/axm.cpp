@@ -2,6 +2,20 @@
 
 All notable changes to **AXM.cpp** are documented in this file. The project adheres to Semantic Versioning.
 
+## [0.6.0] — Low-RAM Engine Upgrades, MoE Routing, Audit Benchmark Harness & Cross-Platform Release CI
+
+### Added
+- **Portable Cross-Platform Build & Release CI (`scripts/build.sh`, `install.sh`, `install.ps1`, `.github/workflows/ci.yml`, `.github/workflows/ci-release.yml`)**: Auto-detects Linux (`x86_64`/`arm64`), Android Termux (`arm64`), macOS (`arm64`, `strip -x`), and Windows (`x64`), auto-fetches SHA-256-pinned `axmc 0.5.1-beta` (`55da6dc0...`), removes `libgomp1` from CI, enforces `<= 524,288 B` + zero `libgomp`, enforces strict `SHA256SUMS.txt` verification in `install.sh`/`install.ps1`, and adds a 5-target release workflow matrix.
+- **`Q4_0` KV-Cache (`ffi/axm_ffi.c`, `src/kv_paged.axm`, `src/main.axm`)**: Exact GGML `Q4_0` block quantization/dot/accumulation (`--kv-type q4_0`, `kv_type=3`) achieving `3.56x` smaller KV RAM vs `f16` at `head_dim=64`, plus `axmcpp test-kv-q4` (`dot_err=0.000e+00`, `accum_err=0.000e+00`).
+- **Attention-Sink Sliding Window (`src/flash_attn.axm`, `src/model.axm`, `src/scheduler.axm`)**: `--kv-window W --kv-sink N` attends over `[0..eff_sink) U [start_pos..seq_len)` inside tiled FlashAttention.
+- **Sparse Top-k Mixture-of-Experts (`src/gguf.axm`, `src/model.axm`, `src/scheduler.axm`, `tests/gen_tiny_gguf.py`)**: Parses `expert_count`/`expert_used_count`/`expert_feed_forward_length`, routes `qwen2moe`/`qwen3moe`/`qwen4moe` expert slices in Pure AXM-LANG (`moe_ffn_forward`), and adds `tests/tiny_moe.gguf` parity testing (`cosine_sim=0.99997308`).
+- **Low-RAM Layer Streaming (`ffi/axm_ffi.c`, `src/model.axm`, `src/scheduler.axm`)**: `--low-ram` applies page-aligned `madvise(MADV_WILLNEED / MADV_DONTNEED)` per transformer layer; verified reducing Peak RSS on `SmolLM2-135M-Instruct-Q4_K_M.gguf` from `123.22 MB` (`f16`) to `58.17 MB` (`-52.8%`).
+- **Audit-Grade Benchmark Harness (`axmcpp bench`)**: Outputs human-readable or `--json` metrics (`version`, `git_sha`, `binary_bytes`, `model_sha256_prefix`, `model_arch`, `quant_type`, `cpu`, `simd_isa`, `threads`, `kv_type`, `kv_memory_mb`, `peak_rss_mb`, `pp`/`tg` median/min/max tok/s).
+
+### Changed
+- Stripped release binary (`build/axmcpp`, Linux x86_64) is **`449,560 B` (`440 KB`)** under `-Wall -Wextra -Werror` with zero `libgomp` dependencies (`<= 512 KB` cap).
+- Updated `GET /health` to report `version: "0.6.0"` and `kv_type`.
+
 ## [0.5.1] — Threadpool Lost-Wakeup Deadlock Fix & Sleep/Wake Stress Gate
 
 ### Fixed

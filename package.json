@@ -1,9 +1,9 @@
 {
   "name": "axmcpp",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
-  "description": "Standalone 396 KB all-device local LLM inference engine written in AXM-LANG.",
+  "description": "Standalone 440 KB all-device local LLM inference engine written in AXM-LANG.",
   "author": "Ayush Mondal (TRB FireOps)",
   "license": "Apache-2.0",
   "scripts": {

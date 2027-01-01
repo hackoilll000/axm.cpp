@@ -475,14 +475,48 @@ def ref_forward_seq(cfg, weights, prompt_ids, n_gen):
             x = [x[i] + o[i] for i in range(dim)]
 
             xb = rmsnorm(x, weights[p + "ffn_norm.weight"], eps, norm_off)
-            gate = matvec(weights[p + "ffn_gate.weight"], hd, dim, xb)
-            up = matvec(weights[p + "ffn_up.weight"], hd, dim, xb)
-            if use_geglu:
-                c0 = 0.7978845608
-                hb = [0.5 * gate[i] * (1.0 + math.tanh(c0 * (gate[i] + 0.044715 * gate[i] ** 3))) * up[i] for i in range(hd)]
+            if p + "ffn_gate_inp.weight" in weights:
+                ne = cfg["expert_count"]
+                k_used = cfg["expert_used_count"]
+                mhd = cfg["moe_hidden_dim"]
+                r_logits = matvec(weights[p + "ffn_gate_inp.weight"], ne, dim, xb)
+                probs_e = softmax(r_logits)
+                selected = []
+                for _ in range(k_used):
+                    best_e = -1
+                    best_p = -1.0
+                    for e in range(ne):
+                        if e in [se for se, _ in selected]:
+                            continue
+                        if probs_e[e] > best_p:
+                            best_p = probs_e[e]
+                            best_e = e
+                    selected.append((best_e, best_p))
+                tsum = sum(wp for _, wp in selected)
+                selected = [(e, wp / tsum) for e, wp in selected]
+                down = [0.0] * dim
+                ge_w = weights[p + "ffn_gate_exps.weight"]
+                ue_w = weights[p + "ffn_up_exps.weight"]
+                de_w = weights[p + "ffn_down_exps.weight"]
+                for e, w_e in selected:
+                    ge_s = ge_w[e * mhd * dim : (e + 1) * mhd * dim]
+                    ue_s = ue_w[e * mhd * dim : (e + 1) * mhd * dim]
+                    de_s = de_w[e * dim * mhd : (e + 1) * dim * mhd]
+                    gate = matvec(ge_s, mhd, dim, xb)
+                    up = matvec(ue_s, mhd, dim, xb)
+                    hb = [(gate[i] / (1.0 + math.exp(-gate[i]))) * up[i] for i in range(mhd)]
+                    eo = matvec(de_s, dim, mhd, hb)
+                    for d in range(dim):
+                        down[d] += w_e * eo[d]
             else:
-                hb = [(gate[i] / (1.0 + math.exp(-gate[i]))) * up[i] for i in range(hd)]
-            down = matvec(weights[p + "ffn_down.weight"], dim, hd, hb)
+                gate = matvec(weights[p + "ffn_gate.weight"], hd, dim, xb)
+                up = matvec(weights[p + "ffn_up.weight"], hd, dim, xb)
+                if use_geglu:
+                    c0 = 0.7978845608
+                    hb = [0.5 * gate[i] * (1.0 + math.tanh(c0 * (gate[i] + 0.044715 * gate[i] ** 3))) * up[i] for i in range(hd)]
+                else:
+                    hb = [(gate[i] / (1.0 + math.exp(-gate[i]))) * up[i] for i in range(hd)]
+                down = matvec(weights[p + "ffn_down.weight"], dim, hd, hb)
             if p + "post_ffw_norm.weight" in weights:
                 down = rmsnorm(down, weights[p + "post_ffw_norm.weight"], eps, norm_off)
             x = [x[i] + down[i] for i in range(dim)]
@@ -596,6 +630,10 @@ def build_model_gguf(out_path, arch, n_layers, dim, hd, n_heads, n_kv, quant_map
         kvs.append((f"{arch}.attn_logit_softcapping", T_FLOAT32, extra_opts["attn_softcap"]))
     if extra_opts.get("final_softcap", 0.0) > 0.0:
         kvs.append((f"{arch}.final_logit_softcapping", T_FLOAT32, extra_opts["final_softcap"]))
+    if extra_opts.get("expert_count", 0) > 0:
+        kvs.append((f"{arch}.expert_count", T_INT32, extra_opts["expert_count"]))
+        kvs.append((f"{arch}.expert_used_count", T_INT32, extra_opts["expert_used_count"]))
+        kvs.append((f"{arch}.expert_feed_forward_length", T_INT32, extra_opts["moe_hidden_dim"]))
 
     tensors = []
     weights = {}
@@ -624,9 +662,17 @@ def build_model_gguf(out_path, arch, n_layers, dim, hd, n_heads, n_kv, quant_map
         if extra_opts.get("post_norms"):
             add_t(p + "post_attention_norm.weight", [dim], [rng.uniform(-0.1, 0.1) for _ in range(dim)], GGML_F32)
         add_t(p + "ffn_norm.weight", [dim], [1.0 + rng.uniform(-0.1, 0.1) if not extra_opts.get("gemma") else rng.uniform(-0.1, 0.1) for _ in range(dim)], GGML_F32)
-        add_t(p + "ffn_gate.weight", [dim, hd], rand_vec(rng, hd * dim, 0.10), quant_map["wgate"])
-        add_t(p + "ffn_up.weight", [dim, hd], rand_vec(rng, hd * dim, 0.10), quant_map["wup"])
-        add_t(p + "ffn_down.weight", [hd, dim], rand_vec(rng, dim * hd, 0.10), quant_map["wdown"])
+        if extra_opts.get("expert_count", 0) > 0:
+            ne = extra_opts["expert_count"]
+            mhd = extra_opts["moe_hidden_dim"]
+            add_t(p + "ffn_gate_inp.weight", [dim, ne], rand_vec(rng, ne * dim, 0.20), GGML_F32)
+            add_t(p + "ffn_gate_exps.weight", [dim, mhd, ne], rand_vec(rng, ne * mhd * dim, 0.10), quant_map["wgate"])
+            add_t(p + "ffn_up_exps.weight", [dim, mhd, ne], rand_vec(rng, ne * mhd * dim, 0.10), quant_map["wup"])
+            add_t(p + "ffn_down_exps.weight", [mhd, dim, ne], rand_vec(rng, ne * dim * mhd, 0.10), quant_map["wdown"])
+        else:
+            add_t(p + "ffn_gate.weight", [dim, hd], rand_vec(rng, hd * dim, 0.10), quant_map["wgate"])
+            add_t(p + "ffn_up.weight", [dim, hd], rand_vec(rng, hd * dim, 0.10), quant_map["wup"])
+            add_t(p + "ffn_down.weight", [hd, dim], rand_vec(rng, dim * hd, 0.10), quant_map["wdown"])
         if extra_opts.get("post_norms"):
             add_t(p + "post_ffw_norm.weight", [dim], [rng.uniform(-0.1, 0.1) for _ in range(dim)], GGML_F32)
 
@@ -636,8 +682,6 @@ def build_model_gguf(out_path, arch, n_layers, dim, hd, n_heads, n_kv, quant_map
 
     write_gguf(out_path, kvs, tensors, alignment=32)
 
-    # Encode prompt "hi" -> BPE merge matches token "hi" (or single-byte fallback if not merged)
-    # Build exact prompt_ids for "hi" (with BOS=0)
     hi_id = tokens.index("hi")
     prompt_ids = [0, hi_id]
     cfg = {
@@ -649,15 +693,31 @@ def build_model_gguf(out_path, arch, n_layers, dim, hd, n_heads, n_kv, quant_map
         "vocab_size": vocab_size,
         "rms_eps": 1e-5,
         "rope_freq_base": 10000.0,
-        "rope_neox": arch in ("qwen2", "qwen3", "gemma", "gemma2", "gemma3"),
+        "rope_neox": arch in ("qwen2", "qwen3", "qwen2moe", "qwen3moe", "gemma", "gemma2", "gemma3"),
         "norm_offset": 1.0 if extra_opts.get("gemma") else 0.0,
         "embed_sqrt": bool(extra_opts.get("gemma")),
         "use_geglu": bool(extra_opts.get("gemma")),
         "attn_softcap": extra_opts.get("attn_softcap", 0.0),
         "final_softcap": extra_opts.get("final_softcap", 0.0),
+        "expert_count": extra_opts.get("expert_count", 0),
+        "expert_used_count": extra_opts.get("expert_used_count", 0),
+        "moe_hidden_dim": extra_opts.get("moe_hidden_dim", 0),
         "eos_id": 1,
     }
     first_logits, gen_ids = ref_forward_seq(cfg, weights, prompt_ids, n_gen=6)
+    dq_refs = {}
+    for kn in [
+        "token_embd.weight",
+        "blk.0.attn_q.weight",
+        "blk.0.attn_k.weight",
+        "blk.0.attn_v.weight",
+        "blk.0.attn_output.weight",
+        "blk.0.ffn_gate.weight",
+        "blk.0.ffn_up.weight",
+        "blk.0.ffn_down.weight",
+    ]:
+        if kn in weights:
+            dq_refs[kn] = weights[kn]
     return {
         "model": out_path,
         "arch": arch,
@@ -665,16 +725,7 @@ def build_model_gguf(out_path, arch, n_layers, dim, hd, n_heads, n_kv, quant_map
         "prompt_ids": prompt_ids,
         "first_logits": first_logits,
         "gen_ids": gen_ids,
-        "dequant_refs": {
-            "token_embd.weight": weights["token_embd.weight"],
-            "blk.0.attn_q.weight": weights["blk.0.attn_q.weight"],
-            "blk.0.attn_k.weight": weights["blk.0.attn_k.weight"],
-            "blk.0.attn_v.weight": weights["blk.0.attn_v.weight"],
-            "blk.0.attn_output.weight": weights["blk.0.attn_output.weight"],
-            "blk.0.ffn_gate.weight": weights["blk.0.ffn_gate.weight"],
-            "blk.0.ffn_up.weight": weights["blk.0.ffn_up.weight"],
-            "blk.0.ffn_down.weight": weights["blk.0.ffn_down.weight"],
-        },
+        "dequant_refs": dq_refs,
     }
 
 
@@ -771,7 +822,31 @@ def main():
     ]
     write_gguf("tests/tiny_spm.gguf", sp_kvs, [], alignment=32)
 
-    refs = {"llama": llama_ref, "qwen3": qwen3_ref, "gemma2": gemma2_ref}
+    # 5. Tiny Qwen3-MoE 1-layer model (4 experts, top-2 active routing)
+    moe_ref = build_model_gguf(
+        "tests/tiny_moe.gguf",
+        arch="qwen3moe",
+        n_layers=1,
+        dim=256,
+        hd=64,
+        n_heads=8,
+        n_kv=4,
+        quant_map={
+            "embd": GGML_F16,
+            "wq": GGML_Q8_0,
+            "wk": GGML_Q8_0,
+            "wv": GGML_Q8_0,
+            "wo": GGML_Q8_0,
+            "wgate": GGML_Q8_0,
+            "wup": GGML_Q8_0,
+            "wdown": GGML_Q8_0,
+            "output": GGML_F16,
+        },
+        seed=2026,
+        extra_opts={"qk_norm": True, "expert_count": 4, "expert_used_count": 2, "moe_hidden_dim": 64},
+    )
+
+    refs = {"llama": llama_ref, "qwen3": qwen3_ref, "gemma2": gemma2_ref, "moe": moe_ref}
     with open("tests/tiny_refs.json", "w") as f:
         json.dump(refs, f)
     print("Generated synthetic GGUF v3 fixtures & F32 references in tests/")

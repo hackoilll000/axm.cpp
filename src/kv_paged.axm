@@ -14,14 +14,17 @@ pub fn kv_block_size() -> i64 { return 16 }
 pub fn kv_type_f16() -> i64 { return 0 }
 pub fn kv_type_q8_0() -> i64 { return 1 }
 pub fn kv_type_fp8() -> i64 { return 2 }
+pub fn kv_type_q4_0() -> i64 { return 3 }
 
 pub fn parse_kv_type(s: str) -> i64 {
+  if str_eq(s, "q4_0") || str_eq(s, "Q4_0") || str_eq(s, "q4") { return kv_type_q4_0() }
   if str_eq(s, "q8_0") || str_eq(s, "Q8_0") { return kv_type_q8_0() }
   if str_eq(s, "fp8") || str_eq(s, "FP8") || str_eq(s, "e4m3") { return kv_type_fp8() }
   return kv_type_f16()
 }
 
 pub fn kv_type_name(kv_type: i64) -> str {
+  if kv_type == kv_type_q4_0() { return "q4_0" }
   if kv_type == kv_type_q8_0() { return "q8_0" }
   if kv_type == kv_type_fp8() { return "fp8" }
   return "f16"
@@ -31,6 +34,12 @@ pub fn kv_type_name(kv_type: i64) -> str {
 pub fn kv_head_row_bytes(kv_type: i64, head_dim: i64) -> i64 {
   if kv_type == kv_type_f16() {
     return head_dim * 2
+  }
+  if kv_type == kv_type_q4_0() {
+    if (head_dim % 32) == 0 {
+      return (head_dim / 32) * 18
+    }
+    return 2 + (head_dim + 1) / 2
   }
   if kv_type == kv_type_q8_0() {
     if (head_dim % 32) == 0 {
@@ -384,6 +393,10 @@ pub fn kv_write_head(pool: PagedKvPool, dst: [u8], dst_off: i64, src: [f32], src
     }
     return
   }
+  if pool.kv_type == kv_type_q4_0() {
+    axm_ffi_kv_q4_0_quant(dst, dst_off, src, src_off, hd)
+    return
+  }
   if pool.kv_type == kv_type_q8_0() {
     if (hd % 32) == 0 {
       let nb: i64 = hd / 32
@@ -494,6 +507,9 @@ pub fn kv_dot_head(pool: PagedKvPool, src_buf: [u8], src_off: i64, q_vec: [f32],
     }
     return acc as f32
   }
+  if pool.kv_type == kv_type_q4_0() {
+    return axm_ffi_kv_q4_0_dot(src_buf, src_off, q_vec, q_off, hd)
+  }
   if pool.kv_type == kv_type_q8_0() {
     let mut acc: f64 = 0.0
     if (hd % 32) == 0 {
@@ -539,6 +555,10 @@ pub fn kv_accum_head(pool: PagedKvPool, src_buf: [u8], src_off: i64, weight: f32
       let vf: f32 = read_f16_le(src_buf, src_off + d * 2)
       out_vec[d] = out_vec[d] + weight * vf
     }
+    return
+  }
+  if pool.kv_type == kv_type_q4_0() {
+    axm_ffi_kv_q4_0_accum(src_buf, src_off, weight, out_vec, hd)
     return
   }
   if pool.kv_type == kv_type_q8_0() {

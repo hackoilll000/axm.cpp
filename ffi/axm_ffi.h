@@ -122,6 +122,22 @@ const char *axm_ffi_wgpu_status(void);
 int64_t     axm_ffi_wgpu_dispatch_layer(int64_t layer_idx, int64_t dim, int64_t hidden_dim);
 void        axm_ffi_wgpu_shutdown(void);
 
+/* v0.6.0: Q4_0 KV-cache kernels, low-RAM madvise streaming, & audit-grade bench helpers */
+void    axm_ffi_kv_q4_0_quant(uint8_t *dst, int64_t dst_off, const float *src, int64_t src_off, int64_t head_dim);
+float   axm_ffi_kv_q4_0_dot(const uint8_t *src_buf, int64_t src_off, const float *q_vec, int64_t q_off, int64_t head_dim);
+void    axm_ffi_kv_q4_0_accum(const uint8_t *src_buf, int64_t src_off, float weight, float *out_vec, int64_t head_dim);
+int64_t axm_ffi_test_kv_q4_0(void);
+
+void    axm_ffi_madvise_range(const uint8_t *buf, int64_t off, int64_t len, int64_t mode);
+
+int64_t     axm_ffi_now_ns(void);
+double      axm_ffi_peak_rss_mb(void);
+const char *axm_ffi_cpu_name(void);
+const char *axm_ffi_sha256_prefix(const char *path);
+const char *axm_ffi_version_str(void);
+const char *axm_ffi_git_sha(void);
+int64_t     axm_ffi_self_size_bytes(void);
+
 #ifdef __cplusplus
 }
 #endif

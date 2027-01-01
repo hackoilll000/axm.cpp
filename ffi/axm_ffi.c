@@ -27,10 +27,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
+#include <mach-o/dyld.h>
 #include <sys/sysctl.h>
 #elif defined(_WIN32)
 #include <windows.h>
@@ -2972,4 +2975,368 @@ int64_t axm_ffi_tcp_write_str(int64_t fd, const char *s, int64_t len) {
 
 void axm_ffi_tcp_close(int64_t fd) {
     if (fd >= 0) close((int)fd);
+}
+
+/* ============================================================================
+ * v0.6.0: Q4_0 KV-Cache Kernels, Low-RAM madvise, & Audit-Grade Bench Helpers
+ * ============================================================================ */
+
+static inline void st_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+void axm_ffi_kv_q4_0_quant(uint8_t *dst, int64_t dst_off, const float *src, int64_t src_off, int64_t head_dim) {
+    if (!dst || !src || head_dim <= 0) return;
+    uint8_t *out = dst + dst_off;
+    const float *x = src + src_off;
+    if ((head_dim % 32) == 0) {
+        int64_t nb = head_dim / 32;
+        for (int64_t b = 0; b < nb; b++) {
+            const float *xb = x + b * 32;
+            uint8_t *bp = out + b * 18;
+            float amax = 0.0f;
+            float vmax = 0.0f;
+            for (int j = 0; j < 32; j++) {
+                float a = fabsf(xb[j]);
+                if (a > amax) { amax = a; vmax = xb[j]; }
+            }
+            float d = vmax / -8.0f;
+            uint16_t dh = f32_to_fp16_scalar(d);
+            st_u16_le(bp, dh);
+            float d_eff = fp16_to_f32_scalar(dh);
+            float id = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+            uint8_t *qs = bp + 2;
+            for (int j = 0; j < 16; j++) {
+                int q0 = (int)floorf(xb[j] * id + 8.5f);
+                int q1 = (int)floorf(xb[j + 16] * id + 8.5f);
+                if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+                if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+                qs[j] = (uint8_t)(q0 | (q1 << 4));
+            }
+        }
+    } else {
+        float amax = 0.0f, vmax = 0.0f;
+        for (int64_t d = 0; d < head_dim; d++) {
+            float a = fabsf(x[d]);
+            if (a > amax) { amax = a; vmax = x[d]; }
+        }
+        float sc = vmax / -8.0f;
+        uint16_t sh = f32_to_fp16_scalar(sc);
+        st_u16_le(out, sh);
+        float sc_eff = fp16_to_f32_scalar(sh);
+        float id = (sc_eff != 0.0f) ? (1.0f / sc_eff) : 0.0f;
+        uint8_t *qs = out + 2;
+        int64_t nb = (head_dim + 1) / 2;
+        for (int64_t i = 0; i < nb; i++) {
+            int64_t i0 = i * 2;
+            int64_t i1 = i0 + 1;
+            int q0 = (int)floorf(x[i0] * id + 8.5f);
+            if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+            int q1 = 8;
+            if (i1 < head_dim) {
+                q1 = (int)floorf(x[i1] * id + 8.5f);
+                if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+            }
+            qs[i] = (uint8_t)(q0 | (q1 << 4));
+        }
+    }
+}
+
+float axm_ffi_kv_q4_0_dot(const uint8_t *src_buf, int64_t src_off, const float *q_vec, int64_t q_off, int64_t head_dim) {
+    if (!src_buf || !q_vec || head_dim <= 0) return 0.0f;
+    const uint8_t *in = src_buf + src_off;
+    const float *qv = q_vec + q_off;
+    double acc = 0.0;
+    if ((head_dim % 32) == 0) {
+        int64_t nb = head_dim / 32;
+        for (int64_t b = 0; b < nb; b++) {
+            const uint8_t *bp = in + b * 18;
+            const uint8_t *qs = bp + 2;
+            const float *qb = qv + b * 32;
+            double d = (double)fp16_to_f32(ld_u16(bp));
+            double s = 0.0;
+            for (int j = 0; j < 16; j++) {
+                int lo = (int)(qs[j] & 0x0F) - 8;
+                int hi = (int)(qs[j] >> 4) - 8;
+                s += (double)qb[j] * (double)lo + (double)qb[j + 16] * (double)hi;
+            }
+            acc += d * s;
+        }
+    } else {
+        double d = (double)fp16_to_f32(ld_u16(in));
+        const uint8_t *qs = in + 2;
+        double s = 0.0;
+        for (int64_t i = 0; i < head_dim; i++) {
+            uint8_t byte = qs[i >> 1];
+            int q = ((i & 1) == 0) ? (int)(byte & 0x0F) : (int)(byte >> 4);
+            s += (double)qv[i] * (double)(q - 8);
+        }
+        acc = d * s;
+    }
+    return (float)acc;
+}
+
+void axm_ffi_kv_q4_0_accum(const uint8_t *src_buf, int64_t src_off, float weight, float *out_vec, int64_t head_dim) {
+    if (!src_buf || !out_vec || head_dim <= 0) return;
+    const uint8_t *in = src_buf + src_off;
+    if ((head_dim % 32) == 0) {
+        int64_t nb = head_dim / 32;
+        for (int64_t b = 0; b < nb; b++) {
+            const uint8_t *bp = in + b * 18;
+            const uint8_t *qs = bp + 2;
+            float *ob = out_vec + b * 32;
+            float w_d = weight * fp16_to_f32(ld_u16(bp));
+            for (int j = 0; j < 16; j++) {
+                ob[j]      += w_d * (float)((int)(qs[j] & 0x0F) - 8);
+                ob[j + 16] += w_d * (float)((int)(qs[j] >> 4) - 8);
+            }
+        }
+    } else {
+        float w_d = weight * fp16_to_f32(ld_u16(in));
+        const uint8_t *qs = in + 2;
+        for (int64_t i = 0; i < head_dim; i++) {
+            uint8_t byte = qs[i >> 1];
+            int q = ((i & 1) == 0) ? (int)(byte & 0x0F) : (int)(byte >> 4);
+            out_vec[i] += w_d * (float)(q - 8);
+        }
+    }
+}
+
+int64_t axm_ffi_test_kv_q4_0(void) {
+    const int64_t hd = 64;
+    float src[64], q[64], out[64], ref_out[64];
+    uint8_t packed[36];
+    for (int i = 0; i < hd; i++) {
+        src[i] = (float)(((i * 19 + 7) % 41) - 20) * 0.125f;
+        q[i]   = (float)(((i * 13 + 3) % 31) - 15) * 0.08f;
+        out[i] = 0.0f;
+        ref_out[i] = 0.0f;
+    }
+    axm_ffi_kv_q4_0_quant(packed, 0, src, 0, hd);
+    /* Reference scalar dequant check */
+    float deq[64];
+    float ref_dot = 0.0f;
+    float w = 0.37f;
+    for (int b = 0; b < 2; b++) {
+        const uint8_t *bp = packed + b * 18;
+        float d = fp16_to_f32_scalar(ld_u16(bp));
+        for (int j = 0; j < 16; j++) {
+            deq[b * 32 + j]      = (float)((int)(bp[2 + j] & 0x0F) - 8) * d;
+            deq[b * 32 + j + 16] = (float)((int)(bp[2 + j] >> 4) - 8) * d;
+        }
+    }
+    for (int i = 0; i < hd; i++) {
+        ref_dot += q[i] * deq[i];
+        ref_out[i] += w * deq[i];
+    }
+    float got_dot = axm_ffi_kv_q4_0_dot(packed, 0, q, 0, hd);
+    axm_ffi_kv_q4_0_accum(packed, 0, w, out, hd);
+    float dot_err = fabsf(got_dot - ref_dot);
+    float acc_err = 0.0f;
+    for (int i = 0; i < hd; i++) {
+        float e = fabsf(out[i] - ref_out[i]);
+        if (e > acc_err) acc_err = e;
+    }
+    float f16_bytes = (float)(hd * 2);
+    float q4_bytes = (float)((hd / 32) * 18);
+    int ok = (dot_err < 1e-4f && acc_err < 1e-5f);
+    printf("KV_Q4_0_TEST dot_err=%.3e accum_err=%.3e ratio_vs_f16=%.2fx status=%s\n",
+           (double)dot_err, (double)acc_err, (double)(f16_bytes / q4_bytes), ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+void axm_ffi_madvise_range(const uint8_t *buf, int64_t off, int64_t len, int64_t mode) {
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__ANDROID__)
+    if (!buf || off < 0 || len <= 0) return;
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
+    uintptr_t mask = (uintptr_t)ps - 1U;
+    uintptr_t start = (uintptr_t)(buf + off) & ~mask;
+    uintptr_t end = ((uintptr_t)(buf + off + len) + mask) & ~mask;
+    if (end <= start) return;
+    int adv = MADV_NORMAL;
+#ifdef MADV_WILLNEED
+    if (mode == 1) adv = MADV_WILLNEED;
+#endif
+#ifdef MADV_DONTNEED
+    if (mode == 2) adv = MADV_DONTNEED;
+#endif
+    (void)madvise((void *)start, (size_t)(end - start), adv);
+#else
+    (void)buf; (void)off; (void)len; (void)mode;
+#endif
+}
+
+int64_t axm_ffi_now_ns(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER freq, ctr;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&ctr);
+    return (int64_t)((double)ctr.QuadPart * 1e9 / (double)freq.QuadPart);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#endif
+}
+
+double axm_ffi_peak_rss_mb(void) {
+#if defined(_WIN32)
+    return 0.0;
+#else
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0.0;
+#if defined(__APPLE__)
+    return (double)ru.ru_maxrss / (1024.0 * 1024.0);
+#else
+    return (double)ru.ru_maxrss / 1024.0;
+#endif
+#endif
+}
+
+const char *axm_ffi_cpu_name(void) {
+    static char buf[128];
+    if (buf[0]) return buf;
+#if defined(__APPLE__)
+    size_t sz = sizeof(buf) - 1;
+    if (sysctlbyname("machdep.cpu.brand_string", buf, &sz, NULL, 0) == 0 && buf[0]) {
+        buf[sizeof(buf) - 1] = '\0';
+        return buf;
+    }
+#elif defined(__linux__) || defined(__ANDROID__)
+    FILE *fp = fopen("/proc/cpuinfo", "r");
+    if (fp) {
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "model name", 10) == 0 || strncmp(line, "Hardware", 8) == 0) {
+                char *col = strchr(line, ':');
+                if (col) {
+                    col++;
+                    while (*col == ' ' || *col == '\t') col++;
+                    size_t l = strlen(col);
+                    while (l > 0 && (col[l - 1] == '\n' || col[l - 1] == '\r' || col[l - 1] == ' ')) col[--l] = '\0';
+                    if (l > 0) {
+                        snprintf(buf, sizeof(buf), "%s", col);
+                        fclose(fp);
+                        return buf;
+                    }
+                }
+            }
+        }
+        fclose(fp);
+    }
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+    snprintf(buf, sizeof(buf), "x86_64");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    snprintf(buf, sizeof(buf), "arm64");
+#else
+    snprintf(buf, sizeof(buf), "unknown");
+#endif
+    return buf;
+}
+
+/* Compact FIPS 180-4 SHA-256 (returns first 16 lowercase hex chars of file digest) */
+static inline uint32_t sha_rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_transform(uint32_t s[8], const uint8_t b[64]) {
+    static const uint32_t K[64] = {
+        0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
+        0xd807aa98U,0x12835b01U,0x243185beU,0x550c7dc3U,0x72be5d74U,0x80deb1feU,0x9bdc06a7U,0xc19bf174U,
+        0xe49b69c1U,0xefbe4786U,0x0fc19dc6U,0x240ca1ccU,0x2de92c6fU,0x4a7484aaU,0x5cb0a9dcU,0x76f988daU,
+        0x983e5152U,0xa831c66dU,0xb00327c8U,0xbf597fc7U,0xc6e00bf3U,0xd5a79147U,0x06ca6351U,0x14292967U,
+        0x27b70a85U,0x2e1b2138U,0x4d2c6dfcU,0x53380d13U,0x650a7354U,0x766a0abbU,0x81c2c92eU,0x92722c85U,
+        0xa2bfe8a1U,0xa81a664bU,0xc24b8b70U,0xc76c51a3U,0xd192e819U,0xd6990624U,0xf40e3585U,0x106aa070U,
+        0x19a4c116U,0x1e376c08U,0x2748774cU,0x34b0bcb5U,0x391c0cb3U,0x4ed8aa4aU,0x5b9cca4fU,0x682e6ff3U,
+        0x748f82eeU,0x78a5636fU,0x84c87814U,0x8cc70208U,0x90befffaU,0xa4506cebU,0xbef9a3f7U,0xc67178f2U
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)b[i*4] << 24) | ((uint32_t)b[i*4+1] << 16) | ((uint32_t)b[i*4+2] << 8) | (uint32_t)b[i*4+3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = sha_rotr(w[i-15], 7) ^ sha_rotr(w[i-15], 18) ^ (w[i-15] >> 3);
+        uint32_t s1 = sha_rotr(w[i-2], 17) ^ sha_rotr(w[i-2], 19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=s[0], bb=s[1], c=s[2], d=s[3], e=s[4], f=s[5], g=s[6], h=s[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + K[i] + w[i];
+        uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+        uint32_t mj = (a & bb) ^ (a & c) ^ (bb & c);
+        uint32_t t2 = S0 + mj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = bb; bb = a; a = t1 + t2;
+    }
+    s[0]+=a; s[1]+=bb; s[2]+=c; s[3]+=d; s[4]+=e; s[5]+=f; s[6]+=g; s[7]+=h;
+}
+
+const char *axm_ffi_sha256_prefix(const char *path) {
+    static char hex[20];
+    hex[0] = '\0';
+    if (!path || !path[0]) return "unknown";
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return "unknown";
+    uint32_t st[8] = {
+        0x6a09e667U,0xbb67ae85U,0x3c6ef372U,0xa54ff53aU,
+        0x510e527fU,0x9b05688cU,0x1f83d9abU,0x5be0cd19U
+    };
+    uint8_t blk[64];
+    size_t blen = 0;
+    uint64_t total = 0;
+    uint8_t io_buf[16384];
+    size_t n;
+    while ((n = fread(io_buf, 1, sizeof(io_buf), fp)) > 0) {
+        total += (uint64_t)n;
+        size_t p = 0;
+        while (p < n) {
+            size_t take = 64 - blen;
+            if (take > n - p) take = n - p;
+            memcpy(blk + blen, io_buf + p, take);
+            blen += take;
+            p += take;
+            if (blen == 64) { sha256_transform(st, blk); blen = 0; }
+        }
+    }
+    fclose(fp);
+    blk[blen++] = 0x80;
+    if (blen > 56) {
+        while (blen < 64) blk[blen++] = 0;
+        sha256_transform(st, blk);
+        blen = 0;
+    }
+    while (blen < 56) blk[blen++] = 0;
+    uint64_t bits = total * 8ULL;
+    for (int i = 0; i < 8; i++) blk[63 - i] = (uint8_t)((bits >> (i * 8)) & 0xFFU);
+    sha256_transform(st, blk);
+    snprintf(hex, sizeof(hex), "%08x%08x", st[0], st[1]);
+    return hex;
+}
+
+#ifndef AXM_VERSION
+#define AXM_VERSION "0.6.0"
+#endif
+#ifndef AXM_GIT_SHA
+#define AXM_GIT_SHA "unknown"
+#endif
+
+const char *axm_ffi_version_str(void) { return AXM_VERSION; }
+const char *axm_ffi_git_sha(void)     { return AXM_GIT_SHA; }
+
+int64_t axm_ffi_self_size_bytes(void) {
+#if defined(__linux__) || defined(__ANDROID__)
+    struct stat st;
+    if (stat("/proc/self/exe", &st) == 0) return (int64_t)st.st_size;
+#elif defined(__APPLE__)
+    char pbuf[PATH_MAX];
+    uint32_t sz = sizeof(pbuf);
+    if (_NSGetExecutablePath(pbuf, &sz) == 0) {
+        struct stat st;
+        if (stat(pbuf, &st) == 0) return (int64_t)st.st_size;
+    }
+#endif
+    return -1;
 }

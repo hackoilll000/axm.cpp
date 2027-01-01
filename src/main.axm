@@ -1,7 +1,8 @@
-/// AXM.cpp v0.5.1 — Standalone Local LLM Inference Engine CLI
+/// AXM.cpp v0.6.0 — Standalone Local LLM Inference Engine CLI
 /// Commands:
 ///   axmcpp info  -m <model.gguf>
 ///   axmcpp run   -m <model.gguf> -p "<prompt>" [options]
+///   axmcpp bench -m <model.gguf> [--runs 5] [--warmup 1] [--pp 128] [--tg 64] [--json]
 ///   axmcpp batch -m <model.gguf> --system "<shared>" --prompts-file <file.txt> --agents N
 ///   axmcpp serve -m <model.gguf> [--host 127.0.0.1] [--port 8080] [--agents 64]
 ///   axmcpp chat  -m <model.gguf> [options]
@@ -28,29 +29,35 @@ import "src/gpu_wgpu.axm"
 fn print_usage() -> void {
   let simd_s: str = axm_ffi_simd_caps()
   let thr_n: i64 = axm_ffi_detect_threads()
-  io.print("AXM.cpp 0.5.1 — Standalone Local LLM Inference Engine (Apache-2.0, SIMD: {simd_s}, auto-threads: {thr_n})")
+  let ver_s: str = axm_ffi_version_str()
+  io.print("AXM.cpp {ver_s} — Standalone Local LLM Inference Engine (Apache-2.0, SIMD: {simd_s}, auto-threads: {thr_n})")
   io.print("Usage:")
   io.print("  axmcpp info  -m <model.gguf>")
   io.print("  axmcpp run   -m <model.gguf> -p \"<prompt>\" [--chat] [--system \"<sys>\"] [--max-tokens N]")
   io.print("               [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--seed N]")
-  io.print("               [--ctx-size N] [--threads N (0=auto)] [--max-ram-mb N] [--kv-f16]")
-  io.print("               [--kv-type f16|q8_0|fp8] [--kv-cache-dir <dir>] [--kv-stats] [--no-bos]")
-  io.print("               [--dump-logits <path>] [--print-ids] [--no-prefix-cache]")
+  io.print("               [--ctx-size N] [--threads N (0=auto)] [--max-ram-mb N] [--kv-f16] [--low-ram]")
+  io.print("               [--kv-type f16|q8_0|fp8|q4_0] [--kv-window N] [--kv-sink N] [--kv-cache-dir <dir>]")
+  io.print("               [--kv-stats] [--no-bos] [--dump-logits <path>] [--print-ids] [--no-prefix-cache]")
   io.print("               [--draft-model <draft.gguf>] [--draft-k N] [--spec-stats] [--json] [--gpu-layers <N|all>]")
+  io.print("  axmcpp bench -m <model.gguf> [--runs 5] [--warmup 1] [--pp 128] [--tg 64] [--json]")
+  io.print("               [--kv-type f16|q8_0|fp8|q4_0] [--kv-window N] [--kv-sink N] [--low-ram]")
+  io.print("               [--ctx-size N] [--threads N (0=auto)] [--max-ram-mb N]")
   io.print("  axmcpp batch -m <model.gguf> --system \"<shared>\" --prompts-file <file.txt> --agents N")
-  io.print("               [--max-tokens N] [--temp F] [--seed N] [--kv-type f16|q8_0|fp8] [--kv-cache-dir <dir>]")
-  io.print("               [--max-ram-mb N] [--max-blocks N] [--ctx-size N] [--threads N (0=auto)]")
-  io.print("               [--no-prefix-cache] [--no-bos] [--print-ids]")
+  io.print("               [--max-tokens N] [--temp F] [--seed N] [--kv-type f16|q8_0|fp8|q4_0] [--kv-cache-dir <dir>]")
+  io.print("               [--max-ram-mb N] [--max-blocks N] [--ctx-size N] [--threads N (0=auto)] [--low-ram]")
+  io.print("               [--kv-window N] [--kv-sink N] [--no-prefix-cache] [--no-bos] [--print-ids]")
   io.print("  axmcpp serve -m <model.gguf> [--host 127.0.0.1] [--port 8080] [--agents 64]")
-  io.print("               [--kv-type f16|q8_0|fp8] [--kv-cache-dir <dir>] [--draft-model <draft.gguf>] [--max-ram-mb N]")
+  io.print("               [--kv-type f16|q8_0|fp8|q4_0] [--kv-window N] [--kv-sink N] [--low-ram]")
+  io.print("               [--kv-cache-dir <dir>] [--draft-model <draft.gguf>] [--max-ram-mb N]")
   io.print("               [--ctx-size N] [--threads N (0=auto)] [--max-tokens N] [--seed N] [--gpu-layers <N|all>]")
   io.print("  axmcpp chat  -m <model.gguf> [--system \"<sys>\"] [--ctx-size N] [--max-tokens N] [--temp F] [--seed N]")
-  io.print("               [--threads N (0=auto)] [--max-ram-mb N] [--kv-f16] [--no-bos]")
+  io.print("               [--threads N (0=auto)] [--max-ram-mb N] [--kv-f16] [--low-ram] [--no-bos]")
   io.print("  axmcpp test-tok     -m <model.gguf> -t \"<text>\" [--no-bos]")
   io.print("  axmcpp test-dequant [-m <model.gguf> [--tensor <name>] [--out <path>]]")
   io.print("  axmcpp test-gpt2-bpe")
   io.print("  axmcpp test-flash")
   io.print("  axmcpp test-kv-pool")
+  io.print("  axmcpp test-kv-q4")
 }
 
 fn split_prompt_lines(content: str, out: VecStr) -> void {
@@ -120,13 +127,15 @@ fn run_test_flash() -> i32 {
   let mut max_err: f64 = 0.0
   for li in 0..6 {
     let slen: i64 = lens[li]
-    for mode in 0..3 {
+    for mode in 0..4 {
       let mut cap: f32 = 0.0 as f32
       let mut win: i64 = 0
+      let mut sink: i64 = 0
       if mode == 1 { cap = 5.0 as f32 }
       if mode == 2 { win = 20 }
-      flash_attn_head(pool, bt, 0, 0, slen, 1, q_vec, 0, out_flash, 0, scale, cap, win, tile_scores, o_acc)
-      naive_attn_head_oracle(pool, bt, 0, 0, slen, 1, q_vec, 0, out_naive, 0, scale, cap, win)
+      if mode == 3 { win = 20; sink = 4 }
+      flash_attn_head(pool, bt, 0, 0, slen, 1, q_vec, 0, out_flash, 0, scale, cap, win, sink, tile_scores, o_acc)
+      naive_attn_head_oracle(pool, bt, 0, 0, slen, 1, q_vec, 0, out_naive, 0, scale, cap, win, sink)
       for d in 0..hd {
         let mut e: f64 = (out_flash[d] - out_naive[d]) as f64
         if e < 0.0 { e = 0.0 - e }
@@ -280,6 +289,11 @@ pub fn main() -> i32 uses fs.read, fs.write {
   if str_eq(cmd, "test-gpt2-bpe") {
     return tok_run_gpt2_selftest()
   }
+  if str_eq(cmd, "test-kv-q4") {
+    let rc_q4: i64 = axm_ffi_test_kv_q4_0()
+    if rc_q4 != 0 { return 1 }
+    return 0
+  }
 
   let mut model_path: str = ""
   let mut prompt: str = ""
@@ -304,6 +318,13 @@ pub fn main() -> i32 uses fs.read, fs.write {
   let mut kv_f16: bool = false
   let mut use_paged_kv: bool = false
   let mut kv_type: i64 = kv_type_f16()
+  let mut kv_window: i64 = 0
+  let mut kv_sink: i64 = 0
+  let mut low_ram: bool = false
+  let mut bench_runs: i64 = 5
+  let mut bench_warmup: i64 = 1
+  let mut bench_pp: i64 = 128
+  let mut bench_tg: i64 = 64
   let mut kv_cache_dir: str = ""
   let mut kv_stats: bool = false
   let mut use_prefix_cache: bool = true
@@ -376,6 +397,27 @@ pub fn main() -> i32 uses fs.read, fs.write {
     } else if str_eq(a, "--kv-type") && ai + 1 < argc {
       kv_type = parse_kv_type(sys_argv(ai + 1))
       use_paged_kv = true
+      ai = ai + 2
+    } else if str_eq(a, "--kv-window") && ai + 1 < argc {
+      kv_window = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--kv-sink") && ai + 1 < argc {
+      kv_sink = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--low-ram") {
+      low_ram = true
+      ai = ai + 1
+    } else if str_eq(a, "--runs") && ai + 1 < argc {
+      bench_runs = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--warmup") && ai + 1 < argc {
+      bench_warmup = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--pp") && ai + 1 < argc {
+      bench_pp = str_to_i64(sys_argv(ai + 1))
+      ai = ai + 2
+    } else if str_eq(a, "--tg") && ai + 1 < argc {
+      bench_tg = str_to_i64(sys_argv(ai + 1))
       ai = ai + 2
     } else if str_eq(a, "--kv-cache-dir") && ai + 1 < argc {
       kv_cache_dir = sys_argv(ai + 1)
@@ -458,6 +500,243 @@ pub fn main() -> i32 uses fs.read, fs.write {
 
   if str_eq(cmd, "info") {
     gguf_print_info(g)
+    gguf_close(g)
+    return 0
+  }
+
+  if str_eq(cmd, "bench") {
+    if bench_runs < 1 { bench_runs = 1 }
+    if bench_warmup < 0 { bench_warmup = 0 }
+    if bench_pp < 1 { bench_pp = 1 }
+    if bench_tg < 1 { bench_tg = 1 }
+    let mut need_ctx: i64 = bench_pp + bench_tg + 8
+    if ctx_size > need_ctx { need_ctx = ctx_size }
+    let m: TransformerModel = model_set_runtime_opts(model_init(g, need_ctx, max_ram_mb, kv_f16), low_ram, kv_window, kv_sink)
+    if !m.valid {
+      sys_eprintln("error: model initialization failed for bench")
+      model_free(m)
+      gguf_close(g)
+      return 1
+    }
+
+    # Dominant quantization type across model tensors
+    let qcnts: [i64] = alloc_i64(32)
+    for ti in 0..g.tensor_count {
+      let tid: i64 = gguf_tensor_type(g, ti)
+      if tid >= 0 && tid < 32 { qcnts[tid] = qcnts[tid] + 1 }
+    }
+    let mut best_q: i64 = 0
+    let mut best_qc: i64 = -1
+    for t in 0..32 {
+      if qcnts[t] > best_qc {
+        best_qc = qcnts[t]
+        best_q = t
+      }
+    }
+    free_buf(qcnts)
+    let quant_s: str = quant_type_name(best_q)
+
+    # Setup KV storage measurement (paged pool when --kv-type passed, else contiguous cache)
+    let mut mb: i64 = max_ram_mb
+    if mb <= 0 { mb = 64 }
+    let mut kv_label: str = "f32"
+    if kv_f16 { kv_label = "f16" }
+    let mut kv_mb: f64 = ((2 * m.n_layers * m.ctx_size * m.kv_dim * 4) as f64) / (1024.0 * 1024.0)
+    if kv_f16 { kv_mb = kv_mb * 0.5 }
+    if use_paged_kv {
+      kv_label = kv_type_name(kv_type)
+      let row_b: i64 = kv_head_row_bytes(kv_type, m.head_dim)
+      kv_mb = ((2 * m.n_layers * (bench_pp + bench_tg) * m.n_kv_heads * row_b) as f64) / (1024.0 * 1024.0)
+    }
+
+    let pp_rates: [f64] = alloc_f64(bench_runs)
+    let tg_rates: [f64] = alloc_f64(bench_runs)
+    let total_iters: i64 = bench_warmup + bench_runs
+    let mut pool_opt: PagedKvPool = kv_pool_new(1, 1, 16, kv_type_f16(), 1, 4)
+    let mut pc_opt: PrefixCache = prefix_cache_new(4)
+    let mut ws_opt: BatchWorkspace = batch_ws_new(m, 1)
+    if use_paged_kv {
+      prefix_cache_free(pc_opt)
+      kv_pool_free(pool_opt)
+      let need_blks: i64 = (bench_pp + bench_tg + 32) / 16 + 4
+      let mut blk_lim: i64 = max_blocks
+      if blk_lim <= 0 { blk_lim = need_blks }
+      pool_opt = kv_pool_new(m.n_layers, m.n_kv_heads, m.head_dim, kv_type, mb, blk_lim)
+      pc_opt = prefix_cache_new(pool_opt.total_blocks)
+    }
+
+    let stride: i64 = (m.ctx_size + 15) / 16 + 1
+    let bt: [i64] = alloc_i64(stride)
+    let s_tok: [i64] = alloc_i64(1)
+    let s_pos: [i64] = alloc_i64(1)
+    let s_idx: [i64] = alloc_i64(1)
+    let s_wb: [i64] = alloc_i64(1)
+    s_idx[0] = 0
+
+    for it in 0..total_iters {
+      for bi in 0..stride { bt[bi] = -1 }
+      let t0: i64 = axm_ffi_now_ns()
+      let mut last_tok: i64 = 1
+      for p in 0..bench_pp {
+        let tok: i64 = 1 + ((p * 37 + 13) % (m.vocab_size - 2))
+        if use_paged_kv {
+          s_tok[0] = tok
+          s_pos[0] = p
+          batch_forward_step(m, g, pool_opt, pc_opt, ws_opt, 1, s_tok, s_pos, bt, stride, s_idx, s_wb)
+        } else {
+          model_forward(m, g, tok, p)
+        }
+        last_tok = tok
+      }
+      let t1: i64 = axm_ffi_now_ns()
+      for step in 0..bench_tg {
+        let pos: i64 = bench_pp + step
+        if use_paged_kv {
+          last_tok = axm_ffi_argmax_f32(ws_opt.logits, m.vocab_size)
+          s_tok[0] = last_tok
+          s_pos[0] = pos
+          batch_forward_step(m, g, pool_opt, pc_opt, ws_opt, 1, s_tok, s_pos, bt, stride, s_idx, s_wb)
+        } else {
+          last_tok = axm_ffi_argmax_f32(m.buf_logits, m.vocab_size)
+          model_forward(m, g, last_tok, pos)
+        }
+      }
+      let t2: i64 = axm_ffi_now_ns()
+      if use_paged_kv {
+        kv_release_seq(pool_opt, bt, 0, stride)
+      }
+      if it >= bench_warmup {
+        let ri: i64 = it - bench_warmup
+        let pp_s: f64 = ((t1 - t0) as f64) / 1000000000.0
+        let tg_s: f64 = ((t2 - t1) as f64) / 1000000000.0
+        if pp_s > 0.0 { pp_rates[ri] = (bench_pp as f64) / pp_s }
+        else { pp_rates[ri] = 0.0 }
+        if tg_s > 0.0 { tg_rates[ri] = (bench_tg as f64) / tg_s }
+        else { tg_rates[ri] = 0.0 }
+      }
+    }
+
+    # Sort rates ascending for exact min / median / max
+    for i in 0..bench_runs {
+      for j in (i + 1)..bench_runs {
+        if pp_rates[j] < pp_rates[i] {
+          let tmp: f64 = pp_rates[i]
+          pp_rates[i] = pp_rates[j]
+          pp_rates[j] = tmp
+        }
+        if tg_rates[j] < tg_rates[i] {
+          let tmp: f64 = tg_rates[i]
+          tg_rates[i] = tg_rates[j]
+          tg_rates[j] = tmp
+        }
+      }
+    }
+
+    let mid: i64 = bench_runs / 2
+    let mut pp_med: f64 = pp_rates[mid]
+    let mut tg_med: f64 = tg_rates[mid]
+    if (bench_runs % 2) == 0 && bench_runs >= 2 {
+      pp_med = (pp_rates[mid - 1] + pp_rates[mid]) * 0.5
+      tg_med = (tg_rates[mid - 1] + tg_rates[mid]) * 0.5
+    }
+    let pp_min: f64 = pp_rates[0]
+    let pp_max: f64 = pp_rates[bench_runs - 1]
+    let tg_min: f64 = tg_rates[0]
+    let tg_max: f64 = tg_rates[bench_runs - 1]
+
+    let ver_s: str = axm_ffi_version_str()
+    let sha_s: str = axm_ffi_git_sha()
+    let bin_b: i64 = axm_ffi_self_size_bytes()
+    let m_sha: str = axm_ffi_sha256_prefix(model_path)
+    let m_mb_s: str = axm_ffi_f64_to_str((g.file_size as f64) / (1024.0 * 1024.0))
+    let cpu_s: str = axm_ffi_cpu_name()
+    let simd_s: str = axm_ffi_simd_caps()
+    let thr_n: i64 = axm_ffi_thread_count()
+    let rss_s: str = axm_ffi_f64_to_str(axm_ffi_peak_rss_mb())
+    let kv_mb_s: str = axm_ffi_f64_to_str(kv_mb)
+    let pp_med_s: str = axm_ffi_f64_to_str(pp_med)
+    let pp_min_s: str = axm_ffi_f64_to_str(pp_min)
+    let pp_max_s: str = axm_ffi_f64_to_str(pp_max)
+    let tg_med_s: str = axm_ffi_f64_to_str(tg_med)
+    let tg_min_s: str = axm_ffi_f64_to_str(tg_min)
+    let tg_max_s: str = axm_ffi_f64_to_str(tg_max)
+    let arch_s: str = g.arch
+
+    if use_json {
+      let sb: StrBuf = strbuf_with_capacity(512)
+      strbuf_push(sb, "{\"version\":\"")
+      strbuf_push(sb, ver_s)
+      strbuf_push(sb, "\",\"git_sha\":\"")
+      strbuf_push(sb, sha_s)
+      strbuf_push(sb, "\",\"binary_bytes\":")
+      strbuf_push_i64(sb, bin_b)
+      strbuf_push(sb, ",\"model\":\"")
+      strbuf_push(sb, model_path)
+      strbuf_push(sb, "\",\"model_sha256_prefix\":\"")
+      strbuf_push(sb, m_sha)
+      strbuf_push(sb, "\",\"model_arch\":\"")
+      strbuf_push(sb, arch_s)
+      strbuf_push(sb, "\",\"quant_type\":\"")
+      strbuf_push(sb, quant_s)
+      strbuf_push(sb, "\",\"model_size_mb\":")
+      strbuf_push(sb, m_mb_s)
+      strbuf_push(sb, ",\"cpu\":\"")
+      strbuf_push(sb, cpu_s)
+      strbuf_push(sb, "\",\"simd_isa\":\"")
+      strbuf_push(sb, simd_s)
+      strbuf_push(sb, "\",\"threads\":")
+      strbuf_push_i64(sb, thr_n)
+      strbuf_push(sb, ",\"kv_type\":\"")
+      strbuf_push(sb, kv_label)
+      strbuf_push(sb, "\",\"kv_memory_mb\":")
+      strbuf_push(sb, kv_mb_s)
+      strbuf_push(sb, ",\"peak_rss_mb\":")
+      strbuf_push(sb, rss_s)
+      strbuf_push(sb, ",\"runs\":")
+      strbuf_push_i64(sb, bench_runs)
+      strbuf_push(sb, ",\"warmup\":")
+      strbuf_push_i64(sb, bench_warmup)
+      strbuf_push(sb, ",\"pp_tokens\":")
+      strbuf_push_i64(sb, bench_pp)
+      strbuf_push(sb, ",\"tg_tokens\":")
+      strbuf_push_i64(sb, bench_tg)
+      strbuf_push(sb, ",\"pp_tok_s_median\":")
+      strbuf_push(sb, pp_med_s)
+      strbuf_push(sb, ",\"pp_tok_s_min\":")
+      strbuf_push(sb, pp_min_s)
+      strbuf_push(sb, ",\"pp_tok_s_max\":")
+      strbuf_push(sb, pp_max_s)
+      strbuf_push(sb, ",\"tg_tok_s_median\":")
+      strbuf_push(sb, tg_med_s)
+      strbuf_push(sb, ",\"tg_tok_s_min\":")
+      strbuf_push(sb, tg_min_s)
+      strbuf_push(sb, ",\"tg_tok_s_max\":")
+      strbuf_push(sb, tg_max_s)
+      strbuf_push(sb, "}")
+      let out_j: str = strbuf_finish(sb)
+      strbuf_free(sb)
+      io.print("{out_j}")
+    } else {
+      io.print("AXM.cpp {ver_s} Benchmark (git={sha_s}, bin={bin_b} B)")
+      io.print("  model:      {model_path} ({m_mb_s} MB, sha256={m_sha}, arch={arch_s}, quant={quant_s})")
+      io.print("  hardware:   {cpu_s} | SIMD={simd_s} | threads={thr_n}")
+      io.print("  memory:     kv_type={kv_label} kv_mb={kv_mb_s} | peak_rss_mb={rss_s}")
+      io.print("  config:     runs={bench_runs} warmup={bench_warmup} pp={bench_pp} tg={bench_tg}")
+      io.print("  pp tok/s:   median={pp_med_s} (min={pp_min_s}, max={pp_max_s})")
+      io.print("  tg tok/s:   median={tg_med_s} (min={tg_min_s}, max={tg_max_s})")
+    }
+
+    free_buf(s_tok)
+    free_buf(s_pos)
+    free_buf(s_idx)
+    free_buf(s_wb)
+    free_buf(bt)
+    free_buf(pp_rates)
+    free_buf(tg_rates)
+    batch_ws_free(ws_opt)
+    prefix_cache_free(pc_opt)
+    kv_pool_free(pool_opt)
+    model_free(m)
     gguf_close(g)
     return 0
   }
@@ -555,7 +834,7 @@ pub fn main() -> i32 uses fs.read, fs.write {
   }
 
   if str_eq(cmd, "run") {
-    let m: TransformerModel = model_init(g, ctx_size, max_ram_mb, kv_f16)
+    let m: TransformerModel = model_set_runtime_opts(model_init(g, ctx_size, max_ram_mb, kv_f16), low_ram, kv_window, kv_sink)
     if !m.valid {
       sys_eprintln("error: model initialization failed (missing core tensors)")
       model_free(m)
@@ -772,7 +1051,7 @@ pub fn main() -> i32 uses fs.read, fs.write {
   }
 
   if str_eq(cmd, "chat") {
-    let m: TransformerModel = model_init(g, ctx_size, max_ram_mb, kv_f16)
+    let m: TransformerModel = model_set_runtime_opts(model_init(g, ctx_size, max_ram_mb, kv_f16), low_ram, kv_window, kv_sink)
     if !m.valid {
       sys_eprintln("error: model initialization failed")
       model_free(m)
@@ -850,7 +1129,7 @@ pub fn main() -> i32 uses fs.read, fs.write {
   }
 
   if str_eq(cmd, "batch") {
-    let m: TransformerModel = model_init(g, ctx_size, max_ram_mb, kv_f16)
+    let m: TransformerModel = model_set_runtime_opts(model_init(g, ctx_size, max_ram_mb, kv_f16), low_ram, kv_window, kv_sink)
     if !m.valid {
       sys_eprintln("error: model initialization failed")
       model_free(m)
@@ -898,7 +1177,7 @@ pub fn main() -> i32 uses fs.read, fs.write {
   }
 
   if str_eq(cmd, "serve") {
-    let m: TransformerModel = model_init(g, ctx_size, max_ram_mb, kv_f16)
+    let m: TransformerModel = model_set_runtime_opts(model_init(g, ctx_size, max_ram_mb, kv_f16), low_ram, kv_window, kv_sink)
     if !m.valid {
       sys_eprintln("error: model initialization failed")
       model_free(m)

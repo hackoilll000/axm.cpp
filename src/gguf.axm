@@ -49,6 +49,9 @@ pub struct GgufModel {
   rope_dim_count: i64,
   attn_softcap: f32,
   final_softcap: f32,
+  expert_count: i64,
+  expert_used_count: i64,
+  expert_ffn_length: i64,
 
   # Tokenizer metadata byte ranges (zero-copy into mmapped data)
   tok_model: str,
@@ -186,6 +189,9 @@ fn gguf_empty(path: str) -> GgufModel {
     rope_dim_count: 0,
     attn_softcap: 0.0 as f32,
     final_softcap: 0.0 as f32,
+    expert_count: 0,
+    expert_used_count: 0,
+    expert_ffn_length: 0,
     tok_model: "",
     tok_bos_id: -1,
     tok_eos_id: -1,
@@ -255,6 +261,12 @@ fn gguf_apply_arch_kv(m: GgufModel, buf: [u8], key: str, vtype: i64, voff: i64) 
     r.attn_softcap = gguf_read_f32_any(buf, voff, vtype)
   } else if str_eq(sub, "final_logit_softcapping") {
     r.final_softcap = gguf_read_f32_any(buf, voff, vtype)
+  } else if str_eq(sub, "expert_count") {
+    r.expert_count = gguf_read_u64_as_i64(buf, voff, vtype)
+  } else if str_eq(sub, "expert_used_count") {
+    r.expert_used_count = gguf_read_u64_as_i64(buf, voff, vtype)
+  } else if str_eq(sub, "expert_feed_forward_length") {
+    r.expert_ffn_length = gguf_read_u64_as_i64(buf, voff, vtype)
   }
   return r
 }
@@ -472,6 +484,10 @@ pub fn gguf_tensor_ne1(m: GgufModel, idx: i64) -> i64 {
   return vec_i64_get(m.t_ne1, idx)
 }
 
+pub fn gguf_tensor_ne2(m: GgufModel, idx: i64) -> i64 {
+  return vec_i64_get(m.t_ne2, idx)
+}
+
 pub fn gguf_tensor_name(m: GgufModel, idx: i64) -> str {
   return vec_str_get(m.t_names, idx)
 }
@@ -512,6 +528,13 @@ pub fn gguf_print_info(m: GgufModel) -> void {
   if m.final_softcap > 0.0 {
     let fc: str = axm_ffi_f64_to_str(m.final_softcap as f64)
     io.print("  final_softcap:   {fc}")
+  }
+  if m.expert_count > 0 {
+    io.print("  expert_count:    {m.expert_count}")
+    io.print("  experts_used:    {m.expert_used_count}")
+    if m.expert_ffn_length > 0 {
+      io.print("  expert_ffn_len:  {m.expert_ffn_length}")
+    }
   }
   io.print("  tok_model:       {ftmodel}")
   io.print("  vocab_size:      {m.tok_tokens_count}")

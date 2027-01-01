@@ -263,6 +263,7 @@ pub fn batch_forward_step(
 
   # 2. Transformer layers with batched matmuls & Tiled FlashAttention over 16-token KV pages
   for l in 0..m.n_layers {
+    model_stream_layer_advice(m, g, l)
     let an_idx: i64 = vec_i64_get(m.l_attn_norm, l)
     let an_off: i64 = gguf_tensor_abs_offset(g, an_idx)
     let an_tid: i64 = gguf_tensor_type(g, an_idx)
@@ -374,7 +375,7 @@ pub fn batch_forward_step(
       flash_attn_all_heads(
         pool, block_tables, sidx * table_stride, l, pos + 1,
         m.n_heads, m.n_kv_heads, ws.q_tmp, ws.o_tmp,
-        m.attn_softcap, 0, ws.tile_scores, ws.o_acc
+        m.attn_softcap, m.kv_window, m.kv_sink, ws.tile_scores, ws.o_acc
       )
       for d in 0..m.q_dim {
         ws.xb[a * m.q_dim + d] = ws.o_tmp[d]
@@ -400,27 +401,37 @@ pub fn batch_forward_step(
       rmsnorm_slice_quant(ws.xb, a * dim, ws.x, a * dim, g.data, fn_off, fn_tid, dim, m.rms_eps, m.norm_offset)
     }
 
-    if n_act == 1 {
-      let wg_i: i64 = vec_i64_get(m.l_wgate, l)
-      let wu_i: i64 = vec_i64_get(m.l_wup, l)
-      matvec_gate_up_fused(
-        ws.hb, g.data, gguf_tensor_abs_offset(g, wg_i), gguf_tensor_type(g, wg_i),
-        ws.hb2, g.data, gguf_tensor_abs_offset(g, wu_i), gguf_tensor_type(g, wu_i),
-        hd, dim, ws.xb
-      )
+    let gi_chk: i64 = vec_i64_get(m.l_ffn_gate_inp, l)
+    let ge_chk: i64 = vec_i64_get(m.l_ffn_gate_exps, l)
+    if m.n_experts > 0 && gi_chk >= 0 && ge_chk >= 0 {
+      for a in 0..n_act {
+        for d in 0..dim { m.buf_xb[d] = ws.xb[a * dim + d] }
+        moe_ffn_forward(m, g, l, m.buf_xb, m.buf_moe_out)
+        for d in 0..dim { ws.xb2[a * dim + d] = m.buf_moe_out[d] }
+      }
     } else {
-      matmat_tensor_batch(ws.hb, g, vec_i64_get(m.l_wgate, l), ws.xb, n_act)
-      matmat_tensor_batch(ws.hb2, g, vec_i64_get(m.l_wup, l), ws.xb, n_act)
-    }
+      if n_act == 1 {
+        let wg_i: i64 = vec_i64_get(m.l_wgate, l)
+        let wu_i: i64 = vec_i64_get(m.l_wup, l)
+        matvec_gate_up_fused(
+          ws.hb, g.data, gguf_tensor_abs_offset(g, wg_i), gguf_tensor_type(g, wg_i),
+          ws.hb2, g.data, gguf_tensor_abs_offset(g, wu_i), gguf_tensor_type(g, wu_i),
+          hd, dim, ws.xb
+        )
+      } else {
+        matmat_tensor_batch(ws.hb, g, vec_i64_get(m.l_wgate, l), ws.xb, n_act)
+        matmat_tensor_batch(ws.hb2, g, vec_i64_get(m.l_wup, l), ws.xb, n_act)
+      }
 
-    let total_hb: i64 = n_act * hd
-    if m.use_geglu {
-      geglu(ws.hb, ws.hb, ws.hb2, total_hb)
-    } else {
-      axm_ffi_swiglu_fast(ws.hb, ws.hb, ws.hb2, total_hb)
-    }
+      let total_hb: i64 = n_act * hd
+      if m.use_geglu {
+        geglu(ws.hb, ws.hb, ws.hb2, total_hb)
+      } else {
+        axm_ffi_swiglu_fast(ws.hb, ws.hb, ws.hb2, total_hb)
+      }
 
-    matmat_tensor_batch(ws.xb2, g, vec_i64_get(m.l_wdown, l), ws.hb, n_act)
+      matmat_tensor_batch(ws.xb2, g, vec_i64_get(m.l_wdown, l), ws.hb, n_act)
+    }
     let pfn_idx: i64 = vec_i64_get(m.l_post_ffw_norm, l)
     for a in 0..n_act {
       if pfn_idx >= 0 {

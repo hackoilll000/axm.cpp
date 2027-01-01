@@ -131,6 +131,12 @@ pub struct TransformerModel {
   use_geglu: bool,
   attn_softcap: f32,
   final_softcap: f32,
+  n_experts: i64,
+  n_experts_used: i64,
+  moe_hidden_dim: i64,
+  low_ram: bool,
+  kv_window: i64,
+  kv_sink: i64,
 
   # Cached tensor indices (-1 if absent)
   t_embd: i64,
@@ -152,6 +158,12 @@ pub struct TransformerModel {
   l_wup: VecI64,
   l_wdown: VecI64,
   l_post_ffw_norm: VecI64,
+  l_ffn_gate_inp: VecI64,
+  l_ffn_gate_exps: VecI64,
+  l_ffn_up_exps: VecI64,
+  l_ffn_down_exps: VecI64,
+  l_range_lo: VecI64,
+  l_range_hi: VecI64,
 
   # Deterministic pre-allocated activation arena & KV cache
   arena: TensorArena,
@@ -165,6 +177,11 @@ pub struct TransformerModel {
   buf_att: [f32],
   buf_hb: [f32],
   buf_hb2: [f32],
+  buf_moe_logits: [f32],
+  buf_moe_out: [f32],
+  buf_moe_tmp: [f32],
+  buf_moe_idxs: [i64],
+  buf_moe_wts: [f32],
   buf_logits: [f32],
   buf_probs: [f32],
   buf_idxs: [i64],
@@ -184,16 +201,70 @@ fn layer_tensor_name(layer: i64, suffix: str) -> str {
 }
 
 pub fn detect_arch_id(arch: str) -> i64 {
-  if str_eq(arch, "qwen2") { return arch_qwen2() }
-  if str_eq(arch, "qwen3") { return arch_qwen3() }
+  if str_eq(arch, "qwen2") || str_eq(arch, "qwen2moe") { return arch_qwen2() }
+  if str_eq(arch, "qwen3") || str_eq(arch, "qwen3moe") || str_eq(arch, "qwen4moe") { return arch_qwen3() }
   if str_eq(arch, "gemma") || str_eq(arch, "gemma2") || str_eq(arch, "gemma3") { return arch_gemma() }
   return arch_llama()
+}
+
+pub fn model_set_runtime_opts(m: TransformerModel, low_ram: bool, kv_window: i64, kv_sink: i64) -> TransformerModel {
+  let mut r = m
+  r.low_ram = low_ram
+  r.kv_window = kv_window
+  r.kv_sink = kv_sink
+  return r
+}
+
+fn layer_update_range(g: GgufModel, tidx: i64, lo_box: [i64], hi_box: [i64]) -> void {
+  if tidx < 0 { return }
+  let off: i64 = gguf_tensor_abs_offset(g, tidx)
+  let tid: i64 = gguf_tensor_type(g, tidx)
+  let ne0: i64 = gguf_tensor_ne0(g, tidx)
+  let mut ne1: i64 = gguf_tensor_ne1(g, tidx)
+  if ne1 <= 0 { ne1 = 1 }
+  let mut ne2: i64 = gguf_tensor_ne2(g, tidx)
+  if ne2 <= 0 { ne2 = 1 }
+  let sz: i64 = quant_row_bytes(tid, ne0) * ne1 * ne2
+  let end_off: i64 = off + sz
+  if off < lo_box[0] { lo_box[0] = off }
+  if end_off > hi_box[0] { hi_box[0] = end_off }
+}
+
+pub fn model_stream_layer_advice(m: TransformerModel, g: GgufModel, layer: i64) -> void {
+  if !m.low_ram { return }
+  if layer > 0 {
+    let p_lo: i64 = vec_i64_get(m.l_range_lo, layer - 1)
+    let p_hi: i64 = vec_i64_get(m.l_range_hi, layer - 1)
+    if p_hi > p_lo {
+      axm_ffi_madvise_range(g.data, p_lo, p_hi - p_lo, 2)
+    }
+  }
+  if layer + 1 < m.n_layers {
+    let n_lo: i64 = vec_i64_get(m.l_range_lo, layer + 1)
+    let n_hi: i64 = vec_i64_get(m.l_range_hi, layer + 1)
+    if n_hi > n_lo {
+      axm_ffi_madvise_range(g.data, n_lo, n_hi - n_lo, 1)
+    }
+  }
 }
 
 pub fn model_init(g: GgufModel, ctx_override: i64, max_ram_mb: i64, kv_f16: bool) -> TransformerModel {
   let arch_id: i64 = detect_arch_id(g.arch)
   let dim: i64 = g.embedding_length
-  let hidden_dim: i64 = g.feed_forward_length
+  let mut hidden_dim: i64 = g.feed_forward_length
+  let n_experts: i64 = g.expert_count
+  let mut n_experts_used: i64 = g.expert_used_count
+  if n_experts > 0 && n_experts_used <= 0 { n_experts_used = 2 }
+  if n_experts_used > n_experts { n_experts_used = n_experts }
+  let mut moe_hidden_dim: i64 = g.expert_ffn_length
+  if n_experts > 0 && moe_hidden_dim <= 0 {
+    let ge0: i64 = gguf_find_tensor(g, layer_tensor_name(0, "ffn_gate_exps.weight"))
+    if ge0 >= 0 { moe_hidden_dim = gguf_tensor_ne1(g, ge0) }
+  }
+  if hidden_dim <= 0 && moe_hidden_dim > 0 { hidden_dim = moe_hidden_dim }
+  let mut ffn_alloc: i64 = hidden_dim
+  if moe_hidden_dim > ffn_alloc { ffn_alloc = moe_hidden_dim }
+  if ffn_alloc < 16 { ffn_alloc = 16 }
   let n_layers: i64 = g.block_count
   let n_heads: i64 = g.head_count
   let mut n_kv_heads: i64 = g.head_count_kv
@@ -239,7 +310,7 @@ pub fn model_init(g: GgufModel, ctx_override: i64, max_ram_mb: i64, kv_f16: bool
     norm_offset = 1.0 as f32
     embed_scale = sqrt(dim as f64) as f32
     use_geglu = true
-  } else if str_eq(g.arch, "phi3") || str_eq(g.arch, "starcoder2") || str_eq(g.arch, "qwen2moe") || str_eq(g.arch, "olmo2") || str_eq(g.arch, "falcon") {
+  } else if str_eq(g.arch, "phi3") || str_eq(g.arch, "starcoder2") || str_eq(g.arch, "qwen2moe") || str_eq(g.arch, "qwen3moe") || str_eq(g.arch, "olmo2") || str_eq(g.arch, "falcon") {
     rope_neox = true
   }
 
@@ -248,7 +319,7 @@ pub fn model_init(g: GgufModel, ctx_override: i64, max_ram_mb: i64, kv_f16: bool
   if kv_f16 { kv_elem_bytes = 2 }
   let rope_half: i64 = rope_dim / 2
   let kv_bytes: i64 = 2 * n_layers * ctx_size * kv_dim * kv_elem_bytes
-  let act_bytes: i64 = (dim * 4 + q_dim * 2 + kv_dim * 2 + n_heads * ctx_size + hidden_dim * 2 + vocab_size * 3 + ctx_size * rope_half * 2) * 8 + 65536
+  let act_bytes: i64 = (dim * 6 + q_dim * 2 + kv_dim * 2 + n_heads * ctx_size + ffn_alloc * 2 + vocab_size * 3 + ctx_size * rope_half * 2) * 8 + 65536
   let needed_mb: i64 = (kv_bytes + act_bytes) / (1024 * 1024) + 2
   let mut budget_mb: i64 = max_ram_mb
   if budget_mb <= 0 {
@@ -279,25 +350,80 @@ pub fn model_init(g: GgufModel, ctx_override: i64, max_ram_mb: i64, kv_f16: bool
   let l_wup: VecI64 = vec_i64_new()
   let l_wdown: VecI64 = vec_i64_new()
   let l_post_ffw_norm: VecI64 = vec_i64_new()
+  let l_ffn_gate_inp: VecI64 = vec_i64_new()
+  let l_ffn_gate_exps: VecI64 = vec_i64_new()
+  let l_ffn_up_exps: VecI64 = vec_i64_new()
+  let l_ffn_down_exps: VecI64 = vec_i64_new()
+  let l_range_lo: VecI64 = vec_i64_new()
+  let l_range_hi: VecI64 = vec_i64_new()
+  let lo_box: [i64] = alloc_i64(1)
+  let hi_box: [i64] = alloc_i64(1)
 
   for l in 0..n_layers {
-    vec_i64_push(l_attn_norm, gguf_find_tensor(g, layer_tensor_name(l, "attn_norm.weight")))
-    vec_i64_push(l_wq, gguf_find_tensor(g, layer_tensor_name(l, "attn_q.weight")))
-    vec_i64_push(l_wk, gguf_find_tensor(g, layer_tensor_name(l, "attn_k.weight")))
-    vec_i64_push(l_wv, gguf_find_tensor(g, layer_tensor_name(l, "attn_v.weight")))
-    vec_i64_push(l_wo, gguf_find_tensor(g, layer_tensor_name(l, "attn_output.weight")))
-    vec_i64_push(l_bq, gguf_find_tensor(g, layer_tensor_name(l, "attn_q.bias")))
-    vec_i64_push(l_bk, gguf_find_tensor(g, layer_tensor_name(l, "attn_k.bias")))
-    vec_i64_push(l_bv, gguf_find_tensor(g, layer_tensor_name(l, "attn_v.bias")))
-    vec_i64_push(l_q_norm, gguf_find_tensor(g, layer_tensor_name(l, "attn_q_norm.weight")))
-    vec_i64_push(l_k_norm, gguf_find_tensor(g, layer_tensor_name(l, "attn_k_norm.weight")))
-    vec_i64_push(l_post_attn_norm, gguf_find_tensor(g, layer_tensor_name(l, "post_attention_norm.weight")))
-    vec_i64_push(l_ffn_norm, gguf_find_tensor(g, layer_tensor_name(l, "ffn_norm.weight")))
-    vec_i64_push(l_wgate, gguf_find_tensor(g, layer_tensor_name(l, "ffn_gate.weight")))
-    vec_i64_push(l_wup, gguf_find_tensor(g, layer_tensor_name(l, "ffn_up.weight")))
-    vec_i64_push(l_wdown, gguf_find_tensor(g, layer_tensor_name(l, "ffn_down.weight")))
-    vec_i64_push(l_post_ffw_norm, gguf_find_tensor(g, layer_tensor_name(l, "post_ffw_norm.weight")))
+    let i_an: i64 = gguf_find_tensor(g, layer_tensor_name(l, "attn_norm.weight"))
+    let i_wq: i64 = gguf_find_tensor(g, layer_tensor_name(l, "attn_q.weight"))
+    let i_wk: i64 = gguf_find_tensor(g, layer_tensor_name(l, "attn_k.weight"))
+    let i_wv: i64 = gguf_find_tensor(g, layer_tensor_name(l, "attn_v.weight"))
+    let i_wo: i64 = gguf_find_tensor(g, layer_tensor_name(l, "attn_output.weight"))
+    let i_bq: i64 = gguf_find_tensor(g, layer_tensor_name(l, "attn_q.bias"))
+    let i_bk: i64 = gguf_find_tensor(g, layer_tensor_name(l, "attn_k.bias"))
+    let i_bv: i64 = gguf_find_tensor(g, layer_tensor_name(l, "attn_v.bias"))
+    let i_qn: i64 = gguf_find_tensor(g, layer_tensor_name(l, "attn_q_norm.weight"))
+    let i_kn: i64 = gguf_find_tensor(g, layer_tensor_name(l, "attn_k_norm.weight"))
+    let i_pan: i64 = gguf_find_tensor(g, layer_tensor_name(l, "post_attention_norm.weight"))
+    let i_fn: i64 = gguf_find_tensor(g, layer_tensor_name(l, "ffn_norm.weight"))
+    let i_wg: i64 = gguf_find_tensor(g, layer_tensor_name(l, "ffn_gate.weight"))
+    let i_wu: i64 = gguf_find_tensor(g, layer_tensor_name(l, "ffn_up.weight"))
+    let i_wd: i64 = gguf_find_tensor(g, layer_tensor_name(l, "ffn_down.weight"))
+    let i_pfn: i64 = gguf_find_tensor(g, layer_tensor_name(l, "post_ffw_norm.weight"))
+    let i_gi: i64 = gguf_find_tensor(g, layer_tensor_name(l, "ffn_gate_inp.weight"))
+    let i_ge: i64 = gguf_find_tensor(g, layer_tensor_name(l, "ffn_gate_exps.weight"))
+    let i_ue: i64 = gguf_find_tensor(g, layer_tensor_name(l, "ffn_up_exps.weight"))
+    let i_de: i64 = gguf_find_tensor(g, layer_tensor_name(l, "ffn_down_exps.weight"))
+
+    lo_box[0] = g.file_size
+    hi_box[0] = 0
+    layer_update_range(g, i_wq, lo_box, hi_box)
+    layer_update_range(g, i_wk, lo_box, hi_box)
+    layer_update_range(g, i_wv, lo_box, hi_box)
+    layer_update_range(g, i_wo, lo_box, hi_box)
+    layer_update_range(g, i_wg, lo_box, hi_box)
+    layer_update_range(g, i_wu, lo_box, hi_box)
+    layer_update_range(g, i_wd, lo_box, hi_box)
+    layer_update_range(g, i_ge, lo_box, hi_box)
+    layer_update_range(g, i_ue, lo_box, hi_box)
+    layer_update_range(g, i_de, lo_box, hi_box)
+
+    vec_i64_push(l_attn_norm, i_an)
+    vec_i64_push(l_wq, i_wq)
+    vec_i64_push(l_wk, i_wk)
+    vec_i64_push(l_wv, i_wv)
+    vec_i64_push(l_wo, i_wo)
+    vec_i64_push(l_bq, i_bq)
+    vec_i64_push(l_bk, i_bk)
+    vec_i64_push(l_bv, i_bv)
+    vec_i64_push(l_q_norm, i_qn)
+    vec_i64_push(l_k_norm, i_kn)
+    vec_i64_push(l_post_attn_norm, i_pan)
+    vec_i64_push(l_ffn_norm, i_fn)
+    vec_i64_push(l_wgate, i_wg)
+    vec_i64_push(l_wup, i_wu)
+    vec_i64_push(l_wdown, i_wd)
+    vec_i64_push(l_post_ffw_norm, i_pfn)
+    vec_i64_push(l_ffn_gate_inp, i_gi)
+    vec_i64_push(l_ffn_gate_exps, i_ge)
+    vec_i64_push(l_ffn_up_exps, i_ue)
+    vec_i64_push(l_ffn_down_exps, i_de)
+    vec_i64_push(l_range_lo, lo_box[0])
+    vec_i64_push(l_range_hi, hi_box[0])
   }
+  free_buf(lo_box)
+  free_buf(hi_box)
+
+  let mut moe_e_alloc: i64 = n_experts
+  if moe_e_alloc < 4 { moe_e_alloc = 4 }
+  let mut moe_k_alloc: i64 = n_experts_used
+  if moe_k_alloc < 4 { moe_k_alloc = 4 }
 
   let rope_tab_sz: i64 = ctx_size * rope_half
   let mut alloc_rt: i64 = rope_tab_sz
@@ -339,6 +465,12 @@ pub fn model_init(g: GgufModel, ctx_override: i64, max_ram_mb: i64, kv_f16: bool
     use_geglu: use_geglu,
     attn_softcap: g.attn_softcap,
     final_softcap: g.final_softcap,
+    n_experts: n_experts,
+    n_experts_used: n_experts_used,
+    moe_hidden_dim: moe_hidden_dim,
+    low_ram: false,
+    kv_window: 0,
+    kv_sink: 0,
     t_embd: t_embd,
     t_out_norm: t_out_norm,
     t_output: t_output,
@@ -358,6 +490,12 @@ pub fn model_init(g: GgufModel, ctx_override: i64, max_ram_mb: i64, kv_f16: bool
     l_wup: l_wup,
     l_wdown: l_wdown,
     l_post_ffw_norm: l_post_ffw_norm,
+    l_ffn_gate_inp: l_ffn_gate_inp,
+    l_ffn_gate_exps: l_ffn_gate_exps,
+    l_ffn_up_exps: l_ffn_up_exps,
+    l_ffn_down_exps: l_ffn_down_exps,
+    l_range_lo: l_range_lo,
+    l_range_hi: l_range_hi,
     arena: ta,
     kv: kv,
     buf_x: tarena_alloc_f32(ta, dim),
@@ -367,8 +505,13 @@ pub fn model_init(g: GgufModel, ctx_override: i64, max_ram_mb: i64, kv_f16: bool
     buf_k: tarena_alloc_f32(ta, kv_dim),
     buf_v: tarena_alloc_f32(ta, kv_dim),
     buf_att: tarena_alloc_f32(ta, n_heads * ctx_size),
-    buf_hb: tarena_alloc_f32(ta, hidden_dim),
-    buf_hb2: tarena_alloc_f32(ta, hidden_dim),
+    buf_hb: tarena_alloc_f32(ta, ffn_alloc),
+    buf_hb2: tarena_alloc_f32(ta, ffn_alloc),
+    buf_moe_logits: alloc_f32(moe_e_alloc),
+    buf_moe_out: tarena_alloc_f32(ta, dim),
+    buf_moe_tmp: tarena_alloc_f32(ta, dim),
+    buf_moe_idxs: alloc_i64(moe_k_alloc),
+    buf_moe_wts: alloc_f32(moe_k_alloc),
     buf_logits: tarena_alloc_f32(ta, vocab_size),
     buf_probs: tarena_alloc_f32(ta, vocab_size),
     buf_idxs: alloc_i64(vocab_size),
@@ -394,6 +537,15 @@ pub fn model_free(m: TransformerModel) -> void {
   vec_i64_free(m.l_wup)
   vec_i64_free(m.l_wdown)
   vec_i64_free(m.l_post_ffw_norm)
+  vec_i64_free(m.l_ffn_gate_inp)
+  vec_i64_free(m.l_ffn_gate_exps)
+  vec_i64_free(m.l_ffn_up_exps)
+  vec_i64_free(m.l_ffn_down_exps)
+  vec_i64_free(m.l_range_lo)
+  vec_i64_free(m.l_range_hi)
+  free_buf(m.buf_moe_logits)
+  free_buf(m.buf_moe_idxs)
+  free_buf(m.buf_moe_wts)
   free_buf(m.rope_cos)
   free_buf(m.rope_sin)
   free_buf(m.buf_idxs)
@@ -436,6 +588,99 @@ fn add_bias_tensor(out: [f32], g: GgufModel, tidx: i64, n: i64) -> void {
   add_bias_quant(out, g.data, gguf_tensor_abs_offset(g, tidx), gguf_tensor_type(g, tidx), n)
 }
 
+/// Sparse top-k Mixture-of-Experts FFN (Pure AXM-LANG router + fused expert slices).
+/// Matches standard Mixtral / Qwen3-MoE routing: softmax over all experts -> top-k -> renormalize.
+pub fn moe_ffn_forward(m: TransformerModel, g: GgufModel, layer: i64, x_in: [f32], out_buf: [f32]) -> void {
+  let ne: i64 = m.n_experts
+  let k: i64 = m.n_experts_used
+  let mhd: i64 = m.moe_hidden_dim
+  let dim: i64 = m.dim
+
+  let gi_idx: i64 = vec_i64_get(m.l_ffn_gate_inp, layer)
+  let ge_idx: i64 = vec_i64_get(m.l_ffn_gate_exps, layer)
+  let ue_idx: i64 = vec_i64_get(m.l_ffn_up_exps, layer)
+  let de_idx: i64 = vec_i64_get(m.l_ffn_down_exps, layer)
+
+  # 1. Router logits = W_gate_inp @ x_in
+  matvec_tensor(m.buf_moe_logits, g, gi_idx, x_in)
+
+  # 2. Numerically stable softmax across all `ne` experts
+  let mut max_l: f32 = m.buf_moe_logits[0]
+  for e in 1..ne {
+    if m.buf_moe_logits[e] > max_l { max_l = m.buf_moe_logits[e] }
+  }
+  let mut sum_e: f64 = 0.0
+  for e in 0..ne {
+    let p: f32 = axm_ffi_expf(m.buf_moe_logits[e] - max_l)
+    m.buf_moe_logits[e] = p
+    sum_e = sum_e + (p as f64)
+  }
+  let inv_s: f32 = (1.0 / sum_e) as f32
+  for e in 0..ne {
+    m.buf_moe_logits[e] = m.buf_moe_logits[e] * inv_s
+  }
+
+  # 3. Deterministic top-k selection (tie-break by lower expert index)
+  for ki in 0..k {
+    let mut best_e: i64 = -1
+    let mut best_p: f32 = -1.0 as f32
+    for e in 0..ne {
+      let mut taken: bool = false
+      for prev in 0..ki {
+        if m.buf_moe_idxs[prev] == e { taken = true }
+      }
+      if !taken && m.buf_moe_logits[e] > best_p {
+        best_p = m.buf_moe_logits[e]
+        best_e = e
+      }
+    }
+    if best_e < 0 { best_e = 0; best_p = 0.0 as f32 }
+    m.buf_moe_idxs[ki] = best_e
+    m.buf_moe_wts[ki] = best_p
+  }
+
+  # 4. Renormalize selected top-k weights to sum to 1.0
+  let mut top_sum: f64 = 0.0
+  for ki in 0..k { top_sum = top_sum + (m.buf_moe_wts[ki] as f64) }
+  if top_sum > 0.0 {
+    let inv_t: f32 = (1.0 / top_sum) as f32
+    for ki in 0..k { m.buf_moe_wts[ki] = m.buf_moe_wts[ki] * inv_t }
+  }
+
+  # 5. Accumulate weighted outputs across the selected `k` experts
+  for d in 0..dim { out_buf[d] = 0.0 as f32 }
+  let ge_base: i64 = gguf_tensor_abs_offset(g, ge_idx)
+  let ge_tid: i64 = gguf_tensor_type(g, ge_idx)
+  let ge_stride: i64 = mhd * quant_row_bytes(ge_tid, dim)
+
+  let ue_base: i64 = gguf_tensor_abs_offset(g, ue_idx)
+  let ue_tid: i64 = gguf_tensor_type(g, ue_idx)
+  let ue_stride: i64 = mhd * quant_row_bytes(ue_tid, dim)
+
+  let de_base: i64 = gguf_tensor_abs_offset(g, de_idx)
+  let de_tid: i64 = gguf_tensor_type(g, de_idx)
+  let de_stride: i64 = dim * quant_row_bytes(de_tid, mhd)
+
+  for ki in 0..k {
+    let eid: i64 = m.buf_moe_idxs[ki]
+    let w_e: f32 = m.buf_moe_wts[ki]
+    matvec_gate_up_fused(
+      m.buf_hb, g.data, ge_base + eid * ge_stride, ge_tid,
+      m.buf_hb2, g.data, ue_base + eid * ue_stride, ue_tid,
+      mhd, dim, x_in
+    )
+    if m.use_geglu {
+      geglu(m.buf_hb, m.buf_hb, m.buf_hb2, mhd)
+    } else {
+      axm_ffi_swiglu_fast(m.buf_hb, m.buf_hb, m.buf_hb2, mhd)
+    }
+    matvec_quant(m.buf_moe_tmp, g.data, de_base + eid * de_stride, de_tid, dim, mhd, m.buf_hb)
+    for d in 0..dim {
+      out_buf[d] = out_buf[d] + w_e * m.buf_moe_tmp[d]
+    }
+  }
+}
+
 /// Forward one token at sequence position `pos`, writing logits into m.buf_logits.
 /// Zero heap allocations during decode loop.
 pub fn model_forward(m: TransformerModel, g: GgufModel, token_id: i64, pos: i64) -> void {
@@ -453,6 +698,7 @@ pub fn model_forward(m: TransformerModel, g: GgufModel, token_id: i64, pos: i64)
 
   # 2. Transformer layers
   for l in 0..m.n_layers {
+    model_stream_layer_advice(m, g, l)
     # Attention RMSNorm
     let an_idx: i64 = vec_i64_get(m.l_attn_norm, l)
     rmsnorm_quant(m.buf_xb, m.buf_x, g.data, gguf_tensor_abs_offset(g, an_idx), gguf_tensor_type(g, an_idx), m.dim, m.rms_eps, m.norm_offset)
@@ -501,41 +747,57 @@ pub fn model_forward(m: TransformerModel, g: GgufModel, token_id: i64, pos: i64)
     # Store K and V into contiguous KV cache
     kv_store(m.kv, l, pos, m.buf_k, m.buf_v)
 
-    # Grouped-Query Attention (GQA)
+    # Grouped-Query Attention (GQA) with optional attention-sink sliding window
     let seq_len: i64 = pos + 1
+    let mut win_start: i64 = 0
+    let mut eff_sink: i64 = 0
+    if m.kv_window > 0 && seq_len > m.kv_window {
+      win_start = seq_len - m.kv_window
+      if m.kv_sink > 0 {
+        eff_sink = m.kv_sink
+        if eff_sink >= win_start {
+          win_start = 0
+          eff_sink = 0
+        }
+      }
+    }
     for h in 0..m.n_heads {
       let q_off: i64 = h * m.head_dim
       let kvh: i64 = h / kv_mul
       let att_off: i64 = h * m.ctx_size
+      let mut max_s: f32 = -1000000000.0 as f32
       for t in 0..seq_len {
+        if t >= eff_sink && t < win_start {
+          m.buf_att[att_off + t] = -1000000000.0 as f32
+          continue
+        }
         let mut sc: f32 = kv_dot_k(m.kv, l, t, kvh, m.buf_q, q_off) * att_scale
         if m.attn_softcap > 0.0 {
           sc = axm_ffi_tanhf(sc / m.attn_softcap) * m.attn_softcap
         }
         m.buf_att[att_off + t] = sc
-      }
-      # Stable softmax over [0..seq_len]
-      let mut max_s: f32 = m.buf_att[att_off]
-      for t in 1..seq_len {
-        if m.buf_att[att_off + t] > max_s {
-          max_s = m.buf_att[att_off + t]
-        }
+        if sc > max_s { max_s = sc }
       }
       let mut sum_e: f64 = 0.0
       for t in 0..seq_len {
+        if t >= eff_sink && t < win_start {
+          m.buf_att[att_off + t] = 0.0 as f32
+          continue
+        }
         let e: f32 = axm_ffi_expf(m.buf_att[att_off + t] - max_s)
         m.buf_att[att_off + t] = e
         sum_e = sum_e + (e as f64)
       }
       let inv_s: f32 = (1.0 / sum_e) as f32
       for t in 0..seq_len {
+        if t >= eff_sink && t < win_start { continue }
         m.buf_att[att_off + t] = m.buf_att[att_off + t] * inv_s
       }
-      # Weighted sum of V
       for d in 0..m.head_dim {
         m.buf_xb[q_off + d] = 0.0 as f32
       }
       for t in 0..seq_len {
+        if t >= eff_sink && t < win_start { continue }
         kv_accum_v(m.kv, l, t, kvh, m.buf_att[att_off + t], m.buf_xb, q_off)
       }
     }
@@ -554,22 +816,26 @@ pub fn model_forward(m: TransformerModel, g: GgufModel, token_id: i64, pos: i64)
     let fn_idx: i64 = vec_i64_get(m.l_ffn_norm, l)
     rmsnorm_quant(m.buf_xb, m.buf_x, g.data, gguf_tensor_abs_offset(g, fn_idx), gguf_tensor_type(g, fn_idx), m.dim, m.rms_eps, m.norm_offset)
 
-    # Fused Gate & Up projections (quantize x ONCE per FFN block) -> SwiGLU / GeGLU
-    let wg_i: i64 = vec_i64_get(m.l_wgate, l)
-    let wu_i: i64 = vec_i64_get(m.l_wup, l)
-    matvec_gate_up_fused(
-      m.buf_hb, g.data, gguf_tensor_abs_offset(g, wg_i), gguf_tensor_type(g, wg_i),
-      m.buf_hb2, g.data, gguf_tensor_abs_offset(g, wu_i), gguf_tensor_type(g, wu_i),
-      m.hidden_dim, m.dim, m.buf_xb
-    )
-    if m.use_geglu {
-      geglu(m.buf_hb, m.buf_hb, m.buf_hb2, m.hidden_dim)
+    # FFN: Sparse Top-K MoE if expert tensors present, else dense SwiGLU / GeGLU
+    let gi_chk: i64 = vec_i64_get(m.l_ffn_gate_inp, l)
+    let ge_chk: i64 = vec_i64_get(m.l_ffn_gate_exps, l)
+    if m.n_experts > 0 && gi_chk >= 0 && ge_chk >= 0 {
+      moe_ffn_forward(m, g, l, m.buf_xb, m.buf_xb2)
     } else {
-      axm_ffi_swiglu_fast(m.buf_hb, m.buf_hb, m.buf_hb2, m.hidden_dim)
+      let wg_i: i64 = vec_i64_get(m.l_wgate, l)
+      let wu_i: i64 = vec_i64_get(m.l_wup, l)
+      matvec_gate_up_fused(
+        m.buf_hb, g.data, gguf_tensor_abs_offset(g, wg_i), gguf_tensor_type(g, wg_i),
+        m.buf_hb2, g.data, gguf_tensor_abs_offset(g, wu_i), gguf_tensor_type(g, wu_i),
+        m.hidden_dim, m.dim, m.buf_xb
+      )
+      if m.use_geglu {
+        geglu(m.buf_hb, m.buf_hb, m.buf_hb2, m.hidden_dim)
+      } else {
+        axm_ffi_swiglu_fast(m.buf_hb, m.buf_hb, m.buf_hb2, m.hidden_dim)
+      }
+      matvec_tensor(m.buf_xb2, g, vec_i64_get(m.l_wdown, l), m.buf_hb)
     }
-
-    # Down projection + optional post-FFN norm + residual
-    matvec_tensor(m.buf_xb2, g, vec_i64_get(m.l_wdown, l), m.buf_hb)
     let pfn_idx: i64 = vec_i64_get(m.l_post_ffw_norm, l)
     if pfn_idx >= 0 {
       rmsnorm_quant(m.buf_xb, m.buf_xb2, g.data, gguf_tensor_abs_offset(g, pfn_idx), gguf_tensor_type(g, pfn_idx), m.dim, m.rms_eps, m.norm_offset)

@@ -79,3 +79,18 @@ extern "C" fn axm_ffi_wgpu_active_layers() -> i64;
 extern "C" fn axm_ffi_wgpu_status() -> str;
 extern "C" fn axm_ffi_wgpu_dispatch_layer(layer_idx: i64, dim: i64, hidden_dim: i64) -> i64;
 extern "C" fn axm_ffi_wgpu_shutdown() -> void;
+
+extern "C" fn axm_ffi_kv_q4_0_quant(dst: [u8], dst_off: i64, src: [f32], src_off: i64, head_dim: i64) -> void;
+extern "C" fn axm_ffi_kv_q4_0_dot(src_buf: [u8], src_off: i64, q_vec: [f32], q_off: i64, head_dim: i64) -> f32;
+extern "C" fn axm_ffi_kv_q4_0_accum(src_buf: [u8], src_off: i64, weight: f32, out_vec: [f32], head_dim: i64) -> void;
+extern "C" fn axm_ffi_test_kv_q4_0() -> i64;
+
+extern "C" fn axm_ffi_madvise_range(buf: [u8], off: i64, len: i64, mode: i64) -> void;
+
+extern "C" fn axm_ffi_now_ns() -> i64;
+extern "C" fn axm_ffi_peak_rss_mb() -> f64;
+extern "C" fn axm_ffi_cpu_name() -> str;
+extern "C" fn axm_ffi_sha256_prefix(path: str) -> str;
+extern "C" fn axm_ffi_version_str() -> str;
+extern "C" fn axm_ffi_git_sha() -> str;
+extern "C" fn axm_ffi_self_size_bytes() -> i64;

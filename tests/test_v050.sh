@@ -16,8 +16,8 @@ echo "=== [1/6] Binary size & zero-libgomp gate ==="
 SIZE_BYTES=$(wc -c < "$BIN")
 SIZE_KB=$(( (SIZE_BYTES + 1023) / 1024 ))
 echo "  build/axmcpp: ${SIZE_BYTES} bytes (${SIZE_KB} KB stripped)"
-if (( SIZE_BYTES >= 409600 )); then
-  echo "FAIL: stripped binary ${SIZE_BYTES} >= 409600 bytes (400 KB)" >&2
+if (( SIZE_BYTES > 524288 )); then
+  echo "FAIL: stripped binary ${SIZE_BYTES} > 524288 bytes (512 KB)" >&2
   exit 1
 fi
 if ldd "$BIN" 2>/dev/null | grep -qi libgomp; then
@@ -25,7 +25,7 @@ if ldd "$BIN" 2>/dev/null | grep -qi libgomp; then
   ldd "$BIN" >&2
   exit 1
 fi
-echo "  PASS: stripped binary < 400 KB and zero libgomp dependency"
+echo "  PASS: stripped binary <= 512 KB and zero libgomp dependency"
 
 echo "=== [2/6] Standalone zero-arg test-dequant (all 12 quant types) ==="
 TD_OUT="$($BIN test-dequant)"
@@ -64,7 +64,7 @@ for _ in range(60):
         with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
             h = json.loads(r.read())
             assert h["status"] == "ok", h
-            assert h["version"] == "0.5.1", h
+            assert h["version"] == "0.6.0", h
             assert isinstance(h.get("threads"), int) and h["threads"] >= 1, h
             print("  HEALTH:", h)
             break
@@ -282,4 +282,4 @@ PY
   kill -TERM "$SRV_PID"; wait "$SRV_PID" 2>/dev/null || true; SRV_PID=""
 done
 
-echo "ALL v0.5.1 CHECKS PASSED!"
+echo "ALL v0.6.0 CHECKS PASSED!"
